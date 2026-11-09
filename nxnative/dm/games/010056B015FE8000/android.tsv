@@ -1,0 +1,13 @@
+# NieR:Automata The End of YoRHa Edition, PlatinumGames engine / NVN, SDK 12.3.9.
+# Tested 2026-11-08: update 1.0.3 on POCO F5 (Snapdragon 7+ Gen 2, Adreno 725, Android 15).
+# Boots with Qualcomm and Turnip v26 R8: movies, frame loop, menus, native name entry and test-save creation.
+# The missing CPU-filled 2D LUT upload is fixed: title/background and the opening ship/clouds now render.
+# Geometry-input and vertex-type VUIDs fixed. Controls in gameplay, colour accuracy, gameplay saves and
+# long-session stability remain unverified; no playable claim. Diagnostics used an isolated .test package.
+status	boots
+# User report 2026-11-09: imported save reaches the map; controls work well, but there are
+# multiple graphics defects and very poor performance. New Game does not reach that map in
+# the reported test. No instrumented reproduction or measured gameplay performance yet.
+tested	v131072 POCO F5 (Snapdragon 7+ Gen 2, Adreno 725, Android 15)
+package	org.nx2a.nierautomata
+orientation	landscape

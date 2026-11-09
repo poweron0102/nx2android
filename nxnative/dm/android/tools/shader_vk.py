@@ -115,7 +115,7 @@ def job_for(key, stage, rec, w):   # dmsh_build.py job_for; transform feedback i
     elif code[:4] == bytes.fromhex('79563412'): code = code[0x100:]
     cp = os.path.join(w, key + '.bin'); open(cp, 'wb').write(code)
     xfb = xfb_layout(key, rec[ci:]) if stage in ('vs', 'gs') else None   # a geometry shader captures what it emits (Xenoblade Chronicles 3's particle update, 293ecebc0136519b)
-    j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'reduced': True, 'sb_align': SB_ALIGN, 'subgroup': SUBGROUP, 'gather_bias': GATHER_BIAS, 'gs_passthrough': False, **({'xfb': xfb} if xfb else {})}
+    j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'reduced': True, 'sb_align': SB_ALIGN, 'subgroup': SUBGROUP, 'gather_bias': GATHER_BIAS, 'gs_passthrough': False, 'viewport_mask': False, **({'xfb': xfb} if xfb else {})}
     if stage == 'cs':   # Runtime captures have no facts-table row; their control section still declares the workgroup.
         x, y, z, shared = struct.unpack_from('<4I', rec, ci + 0x748)
         j.update(local=[x, y, z], shared=(shared + 15) // 16 * 16)
@@ -408,6 +408,19 @@ def main():
         print(f'translating {len(again)} vertex shaders again with their integer inputs ...', flush=True)
         ch2 = [again[i::a.jobs] for i in range(a.jobs) if again[i::a.jobs]]
         with cf.ThreadPoolExecutor(len(ch2)) as ex: rs += list(ex.map(xl, ch2))
+    # Standalone software GS passthrough needs only locations consumed by the bundle's fragment
+    # shaders. Forwarding 16 vec4s plus built-ins exceeds Adreno 725's 64-component limit.
+    # Guest reads used for culling remain tracked independently. XFB keeps the conservative path.
+    fragment_inputs = 0
+    for k in keys:
+        p = os.path.join(w, k + '.spv')
+        if stages[k] == 'ps' and os.path.exists(p): fragment_inputs |= spirv_bindings(open(p, 'rb').read())[2][1][0]
+    geometry = [k for k in keys if stages[k] == 'gs' and not jobs[k].get('xfb')]
+    for k in geometry: jobs[k]['gs_passthrough_mask'] = fragment_inputs & 0xffff
+    if geometry:
+        print(f'translating {len(geometry)} geometry shaders with fragment input mask {fragment_inputs:#x} ...', flush=True)
+        ch3 = [geometry[i::a.jobs] for i in range(a.jobs) if geometry[i::a.jobs]]
+        with cf.ThreadPoolExecutor(len(ch3)) as ex: rs += list(ex.map(xl, ch3))
     errs = collections.Counter()
     for r in rs:
         for ln in r.stderr.splitlines():

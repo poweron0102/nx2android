@@ -93,7 +93,7 @@ static void tf_state(const p_tf_state *t) {
         g_tfc_cur = tf_ctl_slot(t->ctl, 1); g_tf_ctl[g_tfc_cur].ctl = t->ctl; g_tf_ctl[g_tfc_cur].ctr_ok = 0; g_tf_ctl[g_tfc_cur].gs = 0; break;
     case 3: g_tf_on = 1; g_tfc_cur = tf_ctl_slot(t->ctl, 1); if (g_tf_ctl[g_tfc_cur].ctl != t->ctl) { g_tf_ctl[g_tfc_cur].ctl = t->ctl; g_tf_ctl[g_tfc_cur].ctr_ok = 0; g_tf_ctl[g_tfc_cur].gs = 0; } break;   // Resume: on from the bytes written
     default: g_tf_on = 0;                                                // End / Pause: what was captured is read by later draws (as vertices), after the barrier the next pass begins with
-        if (g_tf_in_pass) { vk_end_pass(); g_tf_in_pass = 0; }
+        if (g_tf_in_pass) { vk_sync_end_at(__FILE__, __LINE__); g_tf_in_pass = 0; }
         int i = tf_ctl_slot(t->ctl, 1); g_tf_ctl[i].ctl = t->ctl; g_tf_ctl[i].verts = g_tf_verts;
         if (g_tf_ctl[i].gs && g_tf_ctl[i].dirty) {   // a counted capture: its bytes into the game's control buffer too (+0, one u32 a feedback buffer), for anything that reads it there
             VkBuffer b; VkDeviceSize o; g_tf_ctl[i].dirty = 0;
@@ -305,10 +305,11 @@ static void draw(const p_draw *d) {
     if (gs_split_draw(d->prim, d->ind, 0, 0)) {
         int discard = S.rast_discard;
         g_gs_split_mode = 1; S.rast_discard = 1; draw(d);
-        vk_end_pass(); vk_img_barrier_all(vk_cmd());
+        vk_sync_end_at(__FILE__, __LINE__); vk_img_barrier_all(vk_cmd());
+        vk_sync_gs_mark(vk_cmd(), !discard);
         S.rast_discard = discard;
         if (!discard) { g_gs_split_mode = 2; draw(d); }
-        g_gs_split_mode = 0; return;
+        g_gs_split_mode = 0; vk_sync_cancel(); return;
     }
     VkBuffer mcb = VK_NULL_HANDLE; VkDeviceSize mco = 0; if (mdi_group(d->mdi_cnt, d->ind, d->mdi_i, d->mdi_max, d->mdi_stride, 16, &mcb, &mco)) return;
     int prim = d->prim;
@@ -368,10 +369,11 @@ static void draw_idx(const p_draw_idx *d) {
     if (gs_split_draw(d->prim, d->ind, d->ibuf, index_bytes)) {
         int discard = S.rast_discard;
         g_gs_split_mode = 1; S.rast_discard = 1; draw_idx(d);
-        vk_end_pass(); vk_img_barrier_all(vk_cmd());
+        vk_sync_end_at(__FILE__, __LINE__); vk_img_barrier_all(vk_cmd());
+        vk_sync_gs_mark(vk_cmd(), !discard);
         S.rast_discard = discard;
         if (!discard) { g_gs_split_mode = 2; draw_idx(d); }
-        g_gs_split_mode = 0; return;
+        g_gs_split_mode = 0; vk_sync_cancel(); return;
     }
     VkBuffer mcb = VK_NULL_HANDLE; VkDeviceSize mco = 0; if (mdi_group(d->mdi_cnt, d->ind, d->mdi_i, d->mdi_max, d->mdi_stride, 20, &mcb, &mco)) return;
     int prim = d->prim;
@@ -486,7 +488,7 @@ static void dispatch(const p_dispatch *d) {
     VkBuffer src[3]; VkBufferCopy spans[3]; int nspans = 0;
     if (d->ind && !(nspans = dispatch_indirect_spans(d->ind, src, spans))) { VKRED_ONCE(61, "indirect dispatch arguments are not a valid aligned memory pool range: %#llx", (unsigned long long)d->ind); return; }
     g_vkst.dispatches++;
-    vk_end_pass_land();
+    vk_sync_end_land_at(__FILE__, __LINE__);
     VkCommandBuffer cb = vk_cmd();
     VkDescriptorSetLayout dsl[5] = {cs->dsl}; VkPipelineLayout layout = vk_pipeline_layout(dsl, 1);
     // the group counts before the descriptors: the driver segment stage_set builds carries them at c0 + 0x200 (drv_segment), as nvn_mtl.m's does. Set after it, every
@@ -505,6 +507,7 @@ static void dispatch(const p_dispatch *d) {
     }
     if (p == (void *)1) return;
     vk_img_barrier_all(cb);
+    if(g_vk_sync_level>=2){vk_sync_pass pmeta;memset(&pmeta,0,sizeof pmeta);pmeta.w=d->x;pmeta.h=d->y;vk_sync_pass_begin(&pmeta);uint64_t keys[3]={0,0,cs->key};vk_sync_pass_shader(keys,0x100,(uint32_t)d->z);for(int r=0;r<16;++r)if(S.ssbo[5][r].addr){uint64_t a=S.ssbo[5][r].addr;vkpool_t *pool=vk_pool_of(a,1);vk_sync_pass_resource(pool?pool->lo:0,pool?a-pool->lo:a,S.ssbo[5][r].size,32,3,RK_SBUF);}}
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, (uint32_t)cs->ndyn, dofs);
     void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(0, 0, 0, 0, 0);   // DM_VK_PASS_TIMES: dispatches are timed as passes
@@ -518,7 +521,7 @@ static void dispatch(const p_dispatch *d) {
         vkCmdDispatchIndirect(cb, b, o);   // the same snapshot supplies both the dispatch and the shader's group counts
     }
     else vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
-    vk_pass_ts(1, (uint32_t)d->x, (uint32_t)d->y, PT_DISPATCH, (uint32_t)d->z);
+    vk_sync_dispatch_end(); vk_pass_ts(1, (uint32_t)d->x, (uint32_t)d->y, PT_DISPATCH, (uint32_t)d->z);
     if (!g_x_nodispbar) vk_img_barrier_all(cb);   // DM_VK_X_NODISPBAR=1 (live, a cost measurement that may draw wrong): no barrier after the dispatch
     if (crumbs_on()) { crumb_t *c = crumb_cur(); if (c->n < 32) { c->k[c->n][0] = 0; c->k[c->n][1] = 0; c->k[c->n][2] = cs->key; c->n++; } crumb_mark(1); }
     if (g_x_tracepass == -2 || mdi_log_now()) {   // (DM_VK_TRACE_PASS=-2 lists the dispatches too, with their storage buffers: the addresses for a DM_CTL memdump)

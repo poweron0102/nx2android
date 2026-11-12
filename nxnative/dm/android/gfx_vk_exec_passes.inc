@@ -20,7 +20,7 @@ static void color_alias_map(uint32_t n, const VkImageView views[8], uint32_t mas
 static void bind_chmask(uint32_t mask) {
     if (S.pass_open && mask!=S.chmask.mask) {
         uint8_t map[8];color_alias_map((uint32_t)S.ncol,P_alias_views,mask,map);
-        if (memcmp(map,P_alias,sizeof map)) vk_end_pass();
+        if (memcmp(map,P_alias,sizeof map)) vk_sync_end_at(__FILE__, __LINE__);
     }
     S.chmask.mask=mask;
 }
@@ -138,7 +138,19 @@ static int pass_commit(void) {
         else if (V.has_dynrender) { vkCmdBeginRendering(vk_cmd(), &P_ri); S.rp_pass = 0; }
         else { VKRED_ONCE(76, "render pass or framebuffer failed without dynamic rendering: pass skipped"); return 0; }   // (still pass_open 2: vk_end_pass drops it)
     } else { vkCmdBeginRendering(vk_cmd(), &P_ri); S.rp_pass = 0; }
-    S.pass_open = 1; g_vkst.passes++; g_sub_pass++; g_pass_wmem = 0;
+    S.pass_open = 1;
+    if (g_vk_sync_level >= 2) {
+        vk_sync_pass p; memset(&p,0,sizeof p); p.w=S.pass_w; p.h=S.pass_h; p.samples=S.samples;
+        for(int a=0;a<9;++a) if(P_att[a].im) {
+            vkimg_t *im=P_att[a].im; vk_sync_attachment *x=&p.att[a];
+            const view_t *v=a==8 ? (S.rt_has_dview ? &S.rt_dview:NULL) : (S.rt_has_cview[a] ? &S.rt_cview[a]:NULL);
+            x->pool=im->pool;x->off=im->off;x->size=im->size;x->fmt=P_att[a].fmt;x->w=P_att[a].w;x->h=P_att[a].h;x->samples=im->samples;x->aspect=im->aspect;
+            x->level=v && v->set_levels ? v->base_level:0;x->layer=v && v->set_layers ? v->min_layer:0;x->layers=P_att[a].layers;
+            x->load=a==8 ? P_da.loadOp:P_ca[a].loadOp;x->store=a==8 ? P_da.storeOp:P_ca[a].storeOp;
+        }
+        vk_sync_pass_begin(&p);
+    }
+    g_vkst.passes++; g_sub_pass++; g_pass_wmem = 0;
     for (int i = 0; i < 9; i++) { vkimg_t *a = P_att[i].im; if (a && a->rt_last != g_tex_frame + 1) { a->rt_frames = a->rt_last == g_tex_frame ? a->rt_frames + 1 : 1; a->rt_last = g_tex_frame + 1; } }   // (async_pipe)
     { extern uint64_t g_cmd_gen; g_cmd_gen++; }   // the bind cache starts empty in each pass: Adreno does not keep the state a pass's draws set for the next pass (XC3 drew its lighting black)
     if (g_x_tracepass == -2) { g_x_listpasses = 1; list_reads("before it, dispatches");
@@ -419,7 +431,7 @@ static void bc_draw_back(void) {
 void vk_end_pass(void) {
     if (g_x_listpasses && S.pass_open == 1) { Dl_info di; void *ra = __builtin_return_address(0); uintptr_t base = dladdr((void *)vk_end_pass, &di) ? (uintptr_t)di.dli_fbase : 0; VKLOG("    ended from %#llx (%llu draws)", (unsigned long long)((uintptr_t)ra - base), (unsigned long long)g_pass_draws); list_reads("it"); }   // (DM_VK_TRACE_PASS=-2: who ends each pass)
     if (S.pass_open == 2 && P_cleared) (void)pass_commit();   // only clears: the pass still runs, for its load ops
-    if (S.pass_open == 1) { if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); bc_draw_back(); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
+    if (S.pass_open == 1) { vk_sync_pass_end(); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); bc_draw_back(); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
@@ -501,7 +513,14 @@ static void pixel_history_poll(uint64_t done_fence) {
     g_ph.rows = calloc(PH_MAX, sizeof *g_ph.rows); if (!g_ph.rows) { vkDestroyBuffer(V.dev, g_ph.b, NULL); vkFreeMemory(V.dev, g_ph.mem, NULL); memset(&g_ph, 0, sizeof g_ph); VKLOG("[RED] pixel history: metadata allocation failed"); return; }
     memcpy(g_ph.area, area, sizeof area); g_ph.state = 1; VKLOG("pixel history: next frame at %ux%u:%u,%u (intrusive, at most %d events)", area[0], area[1], area[2], area[3], PH_MAX);
 }
-void vk_end_pass_land(void) { vk_end_pass(); if (vk_sub_open()) vk_ubd_land(vk_cmd()); }
+void vk_sync_end_at(const char *file, unsigned line) {
+    vk_sync_lifecycle(file,line,S.pass_open==2 && P_cleared ? 1:S.pass_open);
+    vk_end_pass();
+}
+void vk_sync_end_land_at(const char *file, unsigned line) {
+    vk_sync_end_at(file,line); if(vk_sub_open()) vk_ubd_land(vk_cmd());
+}
+void vk_end_pass_land(void) { vk_sync_end_at(__FILE__, __LINE__); if (vk_sub_open()) vk_ubd_land(vk_cmd()); }
 static int pass_whole(VkRect2D r) { return !r.offset.x && !r.offset.y && r.extent.width >= S.pass_w && r.extent.height >= S.pass_h; }
 // An empty colour slot 0 (DM_VK_SLOT0_FILL; opt-in, any GPU). A pass whose colour attachments start past slot 0 (slot 0 a null view, VK_ATTACHMENT_UNUSED in a render
 // pass) hung the GPU of an Adreno 830 and lost the device every frame: a OnePlus Pad 3 (driver 0x8032004a) whose pass bound a target in slot 5 with slots 0-4 empty, which a
@@ -646,7 +665,7 @@ static int begin_pass(void) {
       for (int i = 0; i < ncol; i++) if (ca[i].imageView && P_att[i].im != &g_s0_image) { vkimg_t *im2; vk_tex_view(&S.rt_col[i], S.rt_has_cview[i] ? &S.rt_cview[i] : NULL, 0xff, 0, 1, &im2); cs[i] = im2 ? im2->samples : 0; if (cs[i] > 1) any = 1; if (!s0) s0 = cs[i]; else if (cs[i] != s0) mis = 1; }
       if (da.imageView) { vkimg_t *im2; vk_tex_view(&S.rt_dep, S.rt_has_dview ? &S.rt_dview : NULL, 0xff, 0, 1, &im2); cs[8] = im2 ? im2->samples : 0; if (cs[8] > 1) any = 1; if (s0 && cs[8] != s0) mis = 1; }
       if ((any || mis) && n < 10) { n++; VKLOG("pass %ux%u samples: colour %u %u %u %u, depth %u%s", w, h, cs[0], cs[1], cs[2], cs[3], cs[8], mis ? " MISMATCH" : ""); } }
-    if (!g_x_nobar) vk_img_barrier_all(cb);
+    if (!g_x_nobar) vk_sync_begin_barrier(cb);
     if (cut_touch) lrz_touch(dim, (g_lrz_touch & LRZ_CUT) != 0);   // (after the barrier: the earlier command buffer's depth writes come first)
     if (g_x_depth) { da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
     if (g_x_color) for (int i = 0; i < ncol; i++) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;

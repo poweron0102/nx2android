@@ -148,7 +148,7 @@ static int prepare_draw(int prim, int indexed) {
     // the change being tried applies to the found draw and every later one (the later draws are refused too: changing one draw alone proves nothing)
     int var = g_bis_trace >= 0 && g_draw_i >= g_bis_trace ? g_bis_var : 0; if (g_bis_var) g_tracing = 0;   // full logs only the first time
     g_var_now = 0;
-    if (var == 6) vk_end_pass();   // a new pass for this draw
+    if (var == 6) vk_sync_end_at(__FILE__, __LINE__);   // a new pass for this draw
     // A program may have no fragment stage (a depth-only draw: NVN binds by stage mask, and Metroid Dread draws about nine a frame so in its intro; nvn_mtl.m makes them vertex-only pipelines):
     // drawn with no fragment shader and no colour written (Vulkan leaves colour outputs undefined without one), as before only rasterizer-discard draws were
     if (!S.sh[0]) { g_vkst.skip_prog++; VKRED_ONCE(50, "draw with a program whose shaders are not in the bundle: skipped"); return 0; }
@@ -170,7 +170,7 @@ static int prepare_draw(int prim, int indexed) {
     // vertex shader drawing the pre-pass too changed nothing), and a full GPU wait after each submission, explicit barrier bits or a barrier to vertex input
     // did not help; drawing from a copy of the records did, as did a command buffer cut or a transfer read of the written buffer at either end of the run.
     // About +0.45 ms of GPU a frame, 33.2 ms frames held. DM_VK_RD_TOUCH=0 (live, A/B): no read
-    { static int prev; static uint64_t wa[16]; static int nwa; int rd = S.rast_discard; if (!g_x_rdkeep && rd != prev && S.pass_open) vk_end_pass();
+    { static int prev; static uint64_t wa[16]; static int nwa; int rd = S.rast_discard; if (!g_x_rdkeep && rd != prev && S.pass_open) vk_sync_end_at(__FILE__, __LINE__);
       if (rd) { if (!prev) nwa = 0; for (int r = 0; r < 16 && nwa < 16; r++) { uint64_t x = S.ssbo[0][r].addr; int have = 0; for (int i = 0; i < nwa; i++) have |= wa[i] == x; if (x && !have) wa[nwa++] = x; } }
       else if (prev && g_rd_touch && !S.pass_open) rd_read(wa, nwa);
       prev = rd; }
@@ -183,7 +183,7 @@ static int prepare_draw(int prim, int indexed) {
     // uniform updates stay deferred (the draws read their shadows), as at any cut. Only while vk_cmd_split can still begin a part: otherwise the pass would be cut for nothing
     if (g_psplit > 0 && g_x_cbdraws > 0 && S.pass_open == 1 && g_pass_draws >= (uint64_t)g_psplit && !S.rast_discard && (!S.daspect || g_psplit_depth)) {
         int vk_cmd_parts_left(void); if (vk_cmd_parts_left() > 0) { { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) after %llu draws, depth %d", g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, S.dfmt); }
-            vk_end_pass(); g_psplit_now = 1; } }
+            vk_sync_end_at(__FILE__, __LINE__); g_psplit_now = 1; } }
     else if (g_psplit > 0 && S.pass_open == 1 && g_pass_draws == (uint64_t)g_psplit && S.daspect && !g_psplit_depth) { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) has depth (format %d): not split", g_sub_pass - 1, S.pass_w, S.pass_h, S.dfmt); }
     { uint64_t fs = S.sh[1] ? S.sh[1]->key : 0; if (g_x_cutfs && S.pass_open == 1 && (fs == g_x_cutfs || g_prev_fs == g_x_cutfs)) vk_end_pass(); g_prev_fs = fs; }
     if (g_order_pending) { g_order_pending = 0; g_order_check = S.pass_open == 1; }   // an order-only barrier kept the pass open: decided below, once the draw's images are known
@@ -292,7 +292,7 @@ static int prepare_draw(int prim, int indexed) {
     if (g_order_check) {   // the order-only barrier before this draw (see g_order_keep): kept, or the pass ends here with it
         g_order_check = 0; vkshader_t *fs = k.raster_discard ? NULL : S.sh[1];
         if (g_pass_wmem || shader_wmem(S.sh[0]) || shader_wmem(fs) || shader_wmem(S.sh[2]) || order_feedback(3)) {
-            g_order_ended++; vk_end_pass(); vk_img_barrier_all(vk_cmd());
+            g_order_ended++; vk_sync_end_at(__FILE__, __LINE__); vk_img_barrier_all(vk_cmd());
             if (!begin_pass() || !pass_commit()) { g_vkst.skip_rt++; return 0; }
             cb = vk_cmd();
         } else g_order_kept++;
@@ -317,6 +317,19 @@ static int prepare_draw(int prim, int indexed) {
     if (g_ubolog_key && g_ubolog_n > 0 && S.sh[0] && S.sh[0]->key == g_ubolog_key) {   // DM_VK_UBO_LOG: the pipeline the draw got, and its key's hash
         uint64_t kh = fnv(1469598103934665603ull, &k, sizeof k); VKLOG("ubo: present %llu pipeline %p key %016llx um %llx/%llx im %llx/%llx", (unsigned long long)g_tex_frame, (void *)p, (unsigned long long)kh,
               (unsigned long long)k.um[0], (unsigned long long)k.um[1], (unsigned long long)k.im[0], (unsigned long long)k.im[1]); }
+    if(g_vk_sync_level>=2) {
+        uint64_t keys[3]={k.key[0],k.raster_discard ? 0:k.key[1],k.key[2]};
+        vkshader_t *gs=S.sh[2] ? vk_shader_gs_topo(S.sh[2],(VkPrimitiveTopology)k.topo):NULL;if(gs)keys[2]=gs->key;
+        vk_sync_pass_shader(keys,k.gs_split | k.raster_discard<<2 | k.fdz<<3 | k.dual<<4,k.topo);
+        for(int st=0;st<3;++st) if(S.sh[st] && !(st==1 && k.raster_discard)) {
+            for(int b=0;b<S.sh[st]->nbind;++b) {
+                const dmsv_bind *r=&S.sh[st]->b[b]; if(r->reg<0||r->reg>=16)continue;
+                const p_bind_buf *u=r->kind==RK_SBUF ? &S.ssbo[st][r->reg] : (r->kind==RK_CBUF||r->kind==RK_UBO_PTR) ? &S.ubo[st][r->reg]:NULL;
+                if(u && u->addr) { vkpool_t *pool=vk_pool_of(u->addr,1); vk_sync_pass_resource(pool ? pool->lo:0,pool ? u->addr-pool->lo:u->addr,u->size,1u<<st,r->kind==RK_SBUF ? 3:1,r->kind); }
+            }
+            for(int j=0;j<g_stn[st] && j<32;++j)vk_sync_pass_resource(g_stimg[st][j].pool,g_stimg[st][j].off,g_stimg[st][j].size,1u<<st,1,100);
+        }
+    }
     g_vkst.draws++; if (++g_pass_draws > g_vkst.max_pass_draws) g_vkst.max_pass_draws = g_pass_draws;
     if (p != S.bound_pipe) { uint64_t tb = g_prof_on ? tick() : 0; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); S.bound_pipe = p; if (g_prof_on) g_prof_ns[4] += tick() - tb; }
     set_dynamic(cb);

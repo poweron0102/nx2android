@@ -5,7 +5,7 @@ static VkImageSubresourceLayers sub_of(vkimg_t *im, const view_t *v, int has_v, 
     return (VkImageSubresourceLayers){im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT), lv, ly + (layered ? (uint32_t)z : 0), 1};
 }
 static void copy_b2t(const p_copy_b2t *c, int to_texture) {
-    vk_end_pass_land();
+    vk_sync_end_land_at(__FILE__, __LINE__);
     vkimg_t *im = vk_tex(c->tex); const vkfmt_t *f = vk_fmt(c->tex->d.format);
     if (!im || !f) return;
     VkBuffer b; VkDeviceSize o;
@@ -136,7 +136,7 @@ static VkImage transfer_image(VkCommandBuffer cb, VkFormat fmt, uint32_t w, uint
     return im;
 }
 static void copy_t2t(const p_copy_t2t *c) {
-    vk_end_pass();
+    vk_sync_end_at(__FILE__, __LINE__);
     vkimg_t *s = vk_tex(c->src), *d = vk_tex(c->dst);
     if (!s || !d) return;
     const vkfmt_t *sf = vk_fmt(c->src->d.format), *df = vk_fmt(c->dst->d.format);
@@ -217,7 +217,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     vk_img_barrier_all(cb);
 }
 static void clear_tex(const p_clear_tex *c) {
-    vk_end_pass();
+    vk_sync_end_at(__FILE__, __LINE__);
     vkimg_t *im = vk_tex(c->tex); if (!im) return;
     VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, im); vk_img_barrier_all(cb); im->gpu_w = 1;
     VkImageSubresourceLayers l = sub_of(im, &c->view, c->has_view, c->r.zoffset);

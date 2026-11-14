@@ -307,6 +307,7 @@ void vk_init(void) {
     }
     { void vk_dq_init(void); vk_dq_init(); }   // DM_VK_MT_REPLAY: the vkCmd* calls through the recorder thread (gfx_vk_dq.c)
     vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);
+    { void vk_sparse_probe(uint32_t qflags, const VkPhysicalDeviceFeatures *f); vk_sparse_probe(qp[V.qf].queueFlags, &en); }   // DM_VK_SPARSE_PROBE (below)
     size_t dn = pcache_load(); free(ex);
     VKLOG("%s, Vulkan %u.%u, driver %#x; timeline semaphores %s, BC %s, ASTC %s, geometry shaders %s, nullDescriptor %s, custom border colours %s, depth clip control %s, transform feedback %s; pipeline cache %zu bytes",
           V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion), V.props.driverVersion, V.has_timeline ? "yes" : "no (fences)",
@@ -752,6 +753,165 @@ void vk_pool_set_flags(const void *mem, int flags) {
     pthread_rwlock_unlock(&g_pool_mu);
     // DM_VK_MEM_LOG: what the game says of each pool of 1 MB or more (1 CPU_NO_ACCESS, 2 CPU_UNCACHED, 4 CPU_CACHED, 8 GPU_NO_ACCESS, 0x10 GPU_UNCACHED, 0x20 GPU_CACHED)
     { static int n; const char *e = getenv("DM_VK_MEM_LOG"); if (e && atoi(e) && size >= (1u << 20) && n < 96) { n++; VKLOG("memory pool %p +%#llx: NVN flags %#x", mem, (unsigned long long)size, flags); } }
+}
+// ---- sparse binding experiments (no effect on play; both off by default) ----
+// DM_VK_SPARSE_PROBE=1 (start-up): could a pool's chunks (each an imported AHardwareBuffer, mtl_pool_add) sit side by side in one sparse buffer, so that no range
+// crosses a chunk's end (vbuf_joined, vk_cross)? Two 1 MB hardware buffers, each filled with its own pattern, are imported without a dedicated allocation (a sparse
+// buffer cannot take one) and bound one after the other into a 2 MB sparse buffer; a GPU copy of the 64 KB around their seam must read both patterns back. Each step's
+// VkResult goes to the log: "sparse probe: ..."
+static uint64_t g_sparse_gran = 0x10000;   // the sparse buffer's binding granularity, as the probe found it (the pool scan's block size)
+void vk_sparse_probe(uint32_t qflags, const VkPhysicalDeviceFeatures *f) {
+    const char *e = getenv("DM_VK_SPARSE_PROBE"); if (!e || !atoi(e)) return;
+    VKLOG("sparse probe: %s, sparseBinding %u, sparseResidencyBuffer %u, residencyNonResidentStrict %u, sparseAddressSpaceSize %#llx, queue family %u flags %#x (sparse binding %s)", V.props.deviceName,
+          f->sparseBinding, f->sparseResidencyBuffer, V.props.sparseProperties.residencyNonResidentStrict, (unsigned long long)V.props.limits.sparseAddressSpaceSize, V.qf, qflags,
+          qflags & VK_QUEUE_SPARSE_BINDING_BIT ? "yes" : "no");
+    if (!f->sparseBinding || !(qflags & VK_QUEUE_SPARSE_BINDING_BIT)) { VKLOG("sparse probe: RESULT no (the device or the replay's queue has no sparse binding)"); return; }
+    PFN_vkQueueBindSparse bind_sparse = (PFN_vkQueueBindSparse)vkGetDeviceProcAddr(V.dev, "vkQueueBindSparse");
+    PFN_vkGetPhysicalDeviceExternalBufferProperties ext_props = (PFN_vkGetPhysicalDeviceExternalBufferProperties)p_vkGetInstanceProcAddr(V.inst, "vkGetPhysicalDeviceExternalBufferProperties");
+    if (!bind_sparse) { VKLOG("sparse probe: RESULT no (vkQueueBindSparse did not load)"); return; }
+    if (ext_props) {   // what the driver says of a sparse buffer over hardware buffers
+        VkPhysicalDeviceExternalBufferInfo xi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, NULL, VK_BUFFER_CREATE_SPARSE_BINDING_BIT, POOL_USAGE, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+        VkExternalBufferProperties xp = {VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES}; ext_props(V.pd, &xi, &xp);
+        VKLOG("sparse probe: external memory features of a sparse buffer over hardware buffers %#x (importable %s, dedicated only %s)", xp.externalMemoryProperties.externalMemoryFeatures,
+              xp.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT ? "yes" : "no",
+              xp.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT ? "yes" : "no");
+    }
+    enum { CH = 1 << 20, WIN = 0x10000 };
+    VkBuffer sb = VK_NULL_HANDLE, rb = VK_NULL_HANDLE, pb = VK_NULL_HANDLE; VkDeviceMemory cm[2] = {0}, rm = VK_NULL_HANDLE; AHardwareBuffer *ahb[2] = {0};
+    VkCommandPool cp = VK_NULL_HANDLE; VkFence fe = VK_NULL_HANDLE; const char *why = NULL; VkResult r;
+#define SP_TRY(step, call) do { r = (call); if (r) { VKLOG("sparse probe: %s: VkResult %d", step, r); why = step; goto done; } } while (0)
+    VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, VK_BUFFER_CREATE_SPARSE_BINDING_BIT, 2 * CH, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
+    SP_TRY("vkCreateBuffer (sparse, external)", vkCreateBuffer(V.dev, &bi, NULL, &sb));
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, sb, &req);
+    g_sparse_gran = req.alignment ? req.alignment : g_sparse_gran;
+    VKLOG("sparse probe: sparse buffer of 2 MB: size %#llx, alignment (binding granularity) %#llx, memory types %#x", (unsigned long long)req.size, (unsigned long long)req.alignment, req.memoryTypeBits);
+    if (CH % req.alignment) { VKLOG("sparse probe: RESULT no (a 1 MB chunk is not a multiple of the granularity)"); why = "granularity"; goto done; }
+    for (int i = 0; i < 2; i++) {
+        AHardwareBuffer_Desc d = {CH, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
+        if (AHardwareBuffer_allocate(&d, &ahb[i])) { ahb[i] = NULL; VKLOG("sparse probe: AHardwareBuffer_allocate failed"); why = "AHardwareBuffer_allocate"; goto done; }
+        uint32_t *w = NULL;   // the pattern through the CPU, as the game's writes reach a zero-copy pool: (chunk << 28) | word index
+        if (AHardwareBuffer_lock(ahb[i], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, (void **)&w) || !w) { VKLOG("sparse probe: AHardwareBuffer_lock failed"); why = "AHardwareBuffer_lock"; goto done; }
+        for (uint32_t k = 0; k < CH / 4; k++) w[k] = (uint32_t)(i + 1) << 28 | k;
+        AHardwareBuffer_unlock(ahb[i], NULL);
+        VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+        SP_TRY("vkGetAndroidHardwareBufferPropertiesANDROID", vkGetAndroidHardwareBufferPropertiesANDROID(V.dev, ahb[i], &ap));
+        uint32_t bits = ap.memoryTypeBits & req.memoryTypeBits;
+        if (!i) VKLOG("sparse probe: hardware buffer: allocation size %#llx, memory types %#x (shared with the sparse buffer's: %#x)", (unsigned long long)ap.allocationSize, ap.memoryTypeBits, bits);
+        if (!bits) { VKLOG("sparse probe: RESULT no (no memory type both a hardware buffer and a sparse buffer can use)"); why = "memory types"; goto done; }
+        VkImportAndroidHardwareBufferInfoANDROID imp = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, NULL, ahb[i]};   // (no VkMemoryDedicatedAllocateInfo)
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, ap.allocationSize, vk_mem_type(bits, 0, 0)};
+        SP_TRY("vkAllocateMemory (hardware buffer import without a dedicated allocation)", vkAllocateMemory(V.dev, &ai, NULL, &cm[i]));
+    }
+    VKLOG("sparse probe: both hardware buffers imported without a dedicated allocation");
+    VkSparseMemoryBind mb[2] = {{0, CH, cm[0], 0, 0}, {CH, CH, cm[1], 0, 0}};
+    VkSparseBufferMemoryBindInfo bbi = {sb, 2, mb};
+    VkBindSparseInfo bsi = {VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, NULL, 0, NULL, 1, &bbi, 0, NULL, 0, NULL, 0, NULL};
+    VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; SP_TRY("vkCreateFence", vkCreateFence(V.dev, &fci, NULL, &fe));
+    SP_TRY("vkQueueBindSparse", bind_sparse(V.q, 1, &bsi, fe));
+    SP_TRY("vkWaitForFences (bind)", vkWaitForFences(V.dev, 1, &fe, VK_TRUE, 5000000000ull)); vkResetFences(V.dev, 1, &fe);
+    VKLOG("sparse probe: both bound into the sparse buffer");
+    // controls, to tell a broken import from a broken binding: the first hardware buffer's memory bound to a plain buffer too, and the seam filled by the GPU through
+    // the sparse buffer (then read through the GPU and through the hardware buffers' CPU mappings)
+    VkBufferCreateInfo pbi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, CH, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
+    SP_TRY("vkCreateBuffer (plain, external)", vkCreateBuffer(V.dev, &pbi, NULL, &pb));
+    SP_TRY("vkBindBufferMemory (plain over the first import)", vkBindBufferMemory(V.dev, pb, cm[0], 0));
+    VkBufferCreateInfo rbi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, 3 * WIN, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+    SP_TRY("vkCreateBuffer (read-back)", vkCreateBuffer(V.dev, &rbi, NULL, &rb));
+    VkMemoryRequirements rr; vkGetBufferMemoryRequirements(V.dev, rb, &rr);
+    VkMemoryAllocateInfo rai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rr.size, vk_mem_type(rr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+    SP_TRY("vkAllocateMemory (read-back)", vkAllocateMemory(V.dev, &rai, NULL, &rm)); SP_TRY("vkBindBufferMemory (read-back)", vkBindBufferMemory(V.dev, rb, rm, 0));
+    VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, V.qf};
+    SP_TRY("vkCreateCommandPool", vkCreateCommandPool(V.dev, &cpi, NULL, &cp));
+    VkCommandBuffer cb; VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, cp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    SP_TRY("vkAllocateCommandBuffers", vkAllocateCommandBuffers(V.dev, &cai, &cb));
+    VkCommandBufferBeginInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    SP_TRY("vkBeginCommandBuffer", vkBeginCommandBuffer(cb, &cbi));
+    VkBufferCopy rg = {CH - WIN / 2, 0, WIN}; (vkCmdCopyBuffer)(cb, sb, rb, 1, &rg);   // (the replay's sync wrapper is not set up yet)
+    VkBufferCopy rp = {CH - WIN / 2, WIN, WIN / 2}; (vkCmdCopyBuffer)(cb, pb, rb, 1, &rp);   // control 1: the first chunk's end through the plain buffer
+    VkMemoryBarrier tb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    (vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &tb, 0, NULL, 0, NULL);
+    (vkCmdFillBuffer)(cb, sb, CH - WIN / 2, WIN, 0x5eed5eedu);   // control 2: the GPU writes the seam through the sparse buffer
+    (vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &tb, 0, NULL, 0, NULL);
+    VkBufferCopy rf = {CH - WIN / 2, 2 * WIN, WIN}; (vkCmdCopyBuffer)(cb, sb, rb, 1, &rf);
+    VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    (vkCmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
+    SP_TRY("vkEndCommandBuffer", vkEndCommandBuffer(cb));
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL};
+    SP_TRY("vkQueueSubmit (copy across the seam)", vkQueueSubmit(V.q, 1, &si, fe));
+    SP_TRY("vkWaitForFences (copy)", vkWaitForFences(V.dev, 1, &fe, VK_TRUE, 5000000000ull));
+    uint32_t *rd; SP_TRY("vkMapMemory (read-back)", vkMapMemory(V.dev, rm, 0, 3 * WIN, 0, (void **)&rd));
+    uint32_t bad = 0, first = UINT32_MAX, pbad = 0, fbad = 0;
+    for (uint32_t k = 0; k < WIN / 4; k++) {   // the first half from chunk 1's end, the second from chunk 2's start
+        uint32_t want = k < WIN / 8 ? (1u << 28 | ((CH - WIN / 2) / 4 + k)) : (2u << 28 | (k - WIN / 8));
+        if (rd[k] != want) { if (first == UINT32_MAX) first = k; bad++; }
+        if (k < WIN / 8 && rd[WIN / 4 + k] != (1u << 28 | ((CH - WIN / 2) / 4 + k))) pbad++;
+        if (rd[WIN / 2 + k] != 0x5eed5eedu) fbad++;
+    }
+    uint32_t cpu[2] = {0, 0};   // the fill as the CPU sees each hardware buffer: chunk 1's last word, chunk 2's first
+    for (int i = 0; i < 2; i++) { uint32_t *w = NULL; if (!AHardwareBuffer_lock(ahb[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, (void **)&w) && w) { cpu[i] = i ? w[0] : w[CH / 4 - 1]; AHardwareBuffer_unlock(ahb[i], NULL); } }
+    VKLOG("sparse probe: controls: the first import through a plain buffer %s (%u of %u words wrong; word 0 %#x); a GPU fill through the sparse buffer read back by the GPU %s (%u wrong; word 0 %#x), "
+          "seen by the CPU in the hardware buffers %#x / %#x (the fill is 0x5eed5eed)", pbad ? "WRONG" : "right", pbad, WIN / 8, rd[WIN / 4], fbad ? "WRONG" : "right", fbad, rd[WIN / 2], cpu[0], cpu[1]);
+    if (bad) VKLOG("sparse probe: RESULT no (%u of %u words wrong across the seam; the first at byte %#x: %#x)", bad, WIN / 4, first * 4, rd[first]);
+    else VKLOG("sparse probe: RESULT yes (a GPU copy across the seam read both hardware buffers' bytes: chunks of a pool can share one sparse buffer)");
+done:
+    if (why) VKLOG("sparse probe: RESULT no (stopped at %s)", why);
+#undef SP_TRY
+    vkDeviceWaitIdle(V.dev);
+    if (cp) { PFN_vkDestroyCommandPool dp = (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(V.dev, "vkDestroyCommandPool"); if (dp) dp(V.dev, cp, NULL); }
+    if (fe) vkDestroyFence(V.dev, fe, NULL);
+    if (rb) vkDestroyBuffer(V.dev, rb, NULL);
+    if (rm) vkFreeMemory(V.dev, rm, NULL);
+    if (sb) vkDestroyBuffer(V.dev, sb, NULL);
+    if (pb) vkDestroyBuffer(V.dev, pb, NULL);
+    for (int i = 0; i < 2; i++) { if (cm[i]) vkFreeMemory(V.dev, cm[i], NULL); if (ahb[i]) AHardwareBuffer_release(ahb[i]); }
+}
+// DM_VK_POOL_SCAN=1 (live: a DM_CTL "env DM_VK_POOL_SCAN=1" line, set back to 0 when taken): how much of each memory pool of 16 MB or more holds only zeros, by 4 KB page
+// and by block of the sparse granularity (64 KB unless DM_VK_SPARSE_PROBE found another): what a pool bound sparsely could leave without memory if those blocks were
+// the ones never written (a zero is not proof of that: memory the game cleared counts too). Read on a thread of its own, one chunk at a time; a pool with no buffer
+// yet (lazy) is not read. "pool scan: ..." lines, one per chunk and the totals
+typedef struct { uint64_t lo, hi, base, end; int zc, lazy, slab, flags; } scan_ent;
+static void *pool_scan_run(void *arg) {
+    scan_ent *s = arg; int n = 0; while (s[n].hi) n++;
+    uint64_t gran = g_sparse_gran, t0 = pool_ns(), tot = 0, tz4 = 0, tzb = 0, tlazy = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t len = s[i].hi - s[i].lo; tot += len;
+        if (s[i].lazy) { tlazy += len; VKLOG("pool scan: pool %#llx +%#llx chunk %#llx +%#llx (NVN flags %#x): no buffer yet, not read", (unsigned long long)s[i].base, (unsigned long long)(s[i].end - s[i].base),
+                                             (unsigned long long)s[i].lo, (unsigned long long)len, s[i].flags); continue; }
+        uint64_t z4 = 0, zb = 0, nb = 0;
+        for (uint64_t b = s[i].lo; b < s[i].hi; b += gran, nb++) {
+            uint64_t e = b + gran < s[i].hi ? b + gran : s[i].hi; int all = 1;
+            for (uint64_t p = b; p < e; p += 4096) {
+                const uint64_t *w = (const uint64_t *)(uintptr_t)p; uint64_t o = 0;
+                for (int k = 0; k < 512; k++) o |= w[k];
+                if (!o) z4++; else all = 0;
+            }
+            if (all) zb++;
+        }
+        tz4 += z4 * 4096; tzb += zb * gran > len ? len : zb * gran;
+        VKLOG("pool scan: pool %#llx +%#llx chunk %#llx +%#llx (NVN flags %#x, %s): zero 4 KB pages %.1f MB (%.0f%%), zero %llu KB blocks %llu of %llu (%.1f MB, %.0f%%)",
+              (unsigned long long)s[i].base, (unsigned long long)(s[i].end - s[i].base), (unsigned long long)s[i].lo, (unsigned long long)len, s[i].flags,
+              s[i].slab ? "slab slot" : s[i].zc ? "zero-copy" : "copied", z4 * 4096 / 1048576.0, 100.0 * z4 * 4096 / len, (unsigned long long)(gran >> 10),
+              (unsigned long long)zb, (unsigned long long)nb, zb * gran / 1048576.0, 100.0 * zb / (nb ? nb : 1));
+    }
+    VKLOG("pool scan: %d chunks of pools of 16 MB or more, %.1f MB (%.1f MB with no buffer yet, not read): %.1f MB in zero 4 KB pages, %.1f MB in zero %llu KB blocks; %.0f ms",
+          n, tot / 1048576.0, tlazy / 1048576.0, tz4 / 1048576.0, tzb / 1048576.0, (unsigned long long)(gran >> 10), (pool_ns() - t0) / 1e6);
+    free(s); return NULL;
+}
+void vk_pool_scan_poll(void) {
+    const char *e = getenv("DM_VK_POOL_SCAN"); if (!e || !atoi(e)) return;
+    setenv("DM_VK_POOL_SCAN", "0", 1);
+    pthread_rwlock_rdlock(&g_pool_mu);
+    scan_ent *s = calloc((size_t)g_npool + 1, sizeof *s); int n = 0;
+    for (int i = 0; s && i < g_npool; i++) {
+        const vkpool_t *p = &g_pool[i]; if (p->end - p->base < (16ull << 20)) continue;
+        s[n++] = (scan_ent){p->lo, p->hi, p->base, p->end, p->zero_copy, (int)__atomic_load_n(&p->lazy, __ATOMIC_ACQUIRE), p->slab != NULL, p->flags};
+    }
+    pthread_rwlock_unlock(&g_pool_mu);
+    if (!s) return;
+    for (int i = 1; i < n; i++) for (int j = i; j > 0 && s[j].lo < s[j - 1].lo; j--) { scan_ent t = s[j]; s[j] = s[j - 1]; s[j - 1] = t; }   // by address
+    VKLOG("pool scan: %d chunks to read", n);
+    pthread_t th; if (pthread_create(&th, NULL, pool_scan_run, s)) { free(s); return; } pthread_detach(th);
 }
 static uint64_t g_sync_bytes, g_sync_full;   // copied pools: bytes copied by the incremental sync, full copies
 // Copied pools: the guest's bytes into the GPU copy. The first sync copies the whole pool; later ones copy only the 64 KB blocks with pages the CPU wrote since the last

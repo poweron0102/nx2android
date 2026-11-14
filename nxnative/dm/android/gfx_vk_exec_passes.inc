@@ -435,6 +435,7 @@ void vk_end_pass(void) {
     if (S.pass_open == 1 && g_lin_back && g_pass_draws) lin_back();
     if (S.pass_open == 1) crumb_mark(0);
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
+    if (g_gsb.n) gsb_flush();   // the ended pass held a batch's effects draws: their rasterization, in a pass of its own, before whatever ended it
 }
 // a pass end before something that reads or writes pool memory other than through a uniform binding (copies, fills, dispatches, buffer ↔ texture
 // copies, the submission's end): the deferred uniform updates land first (draws read them through their shadows, so ordinary pass ends keep them)
@@ -743,6 +744,7 @@ static int clear_masked(const p_clear_color *c, VkRect2D r) {   // 1 = done
     return 1;
 }
 static void clear_color(const p_clear_color *c) {
+    if (g_gsb.n) vk_sync_end_at(__FILE__, __LINE__);   // a clear follows the batch's rasterization
     if (!begin_pass()) return;
     if (c->index < 0 || c->index >= S.ncol) return;
     p_clear_color mapped=*c;mapped.index=P_alias[c->index];c=&mapped;
@@ -765,6 +767,7 @@ static void clear_color(const p_clear_color *c) {
     if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
 }
 static void clear_ds(const p_clear_ds *c) {
+    if (g_gsb.n) vk_sync_end_at(__FILE__, __LINE__);   // (clear_color)
     if (!begin_pass() || !S.daspect) return;
     // Diagnostic only: test whether bad colour depends on data surviving a frame's depth clear.
     if (g_x_depth_clear_color && c->depth_mask && S.ncol && S.cfmt[0] == VK_FORMAT_B10G11R11_UFLOAT_PACK32) { p_clear_color z = {0}; z.mask = 0xf; clear_color(&z); }

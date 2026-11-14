@@ -252,6 +252,8 @@ DM_VK_FDZ	bool	1	profile	live	gfx_vk_exec.c	no fragment-depth variants: draws th
 DM_VK_FLIPY	bool		debug	live	gfx_vk_exec.c	the old clip-space y convention (pictures flip)
 DM_VK_FRONT	int		debug	start	gfx_vk_exec.c	2`
 DM_VK_GS_BARRIER_COALESCE	bool		debug	start	gfx_vk_sync.c	omit the full barrier between a split geometry draw's effects and its rasterization only when the two are exactly adjacent in one command buffer (docs/VULKAN_SYNC_EXPERIMENT.md). An experiment: may draw wrong
+DM_VK_GS_BATCH	bool	1	debug	live	gfx_vk_exec.c	`0` = split geometry draws one at a time (two passes and their barriers per draw), not batched: consecutive eligible draws share one effects pass and one rasterization pass (`gfx_vk_exec_xfb.inc` gsb_join, gsb_flush)
+DM_VK_GS_FX_DISCARD	bool		debug	live	gfx_vk_exec.c	`1` = a split geometry draw's effects as one discarded point with rasterizer discard, as before; default: the effects variant that outputs nothing, without discard (Turnip on Adreno 725 ran the geometry stages of a discard pipeline about three times slower)
 DM_VK_GS_SPLIT	bool	0	profile	live	gfx_vk_exec.c	1 = split geometry-shader draws (gfx_vk_gs_split.c)
 DM_VK_IMG_BLOCKS	bool		debug	start	gfx_vk_core.c	small images take a slot of a shared memory block (default); 0: every image gets memory of its own (A/B)
 DM_VK_LIN_BACK	bool		debug	live	gfx_vk_exec.c	what the GPU draws into a linear render target (NVN `LINEAR_RENDER_TARGET`) stays in the Vulkan image, as before (default: copied back to the texture's pool memory after the pass, so the CPU can read it; Super Mario Odyssey's ground fog reads its wave surface this way)

@@ -22,7 +22,7 @@ class GeometrySplit(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             result = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn('43 cases passed', result.stdout)
+            self.assertIn('63 cases passed', result.stdout)
 
 
 if __name__ == '__main__':

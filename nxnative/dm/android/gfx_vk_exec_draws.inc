@@ -10,8 +10,13 @@ static struct { uint64_t gen; VkViewport vp; VkRect2D sc; float bc[4]; int sm[2]
 static int bc_fresh(void) { if (g_bc.gen != g_cmd_gen || g_x_nobc || g_bc_stale) { g_bc_stale = 0; memset(&g_bc, 0, sizeof g_bc); g_bc.gen = g_cmd_gen; g_bc.it = (VkIndexType)-1; return 1; } return 0; }
 #define BC_SAME(field, val) (!fresh && !memcmp(&g_bc.field, &(val), sizeof g_bc.field))
 static void bc_index(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkIndexType t) {
+    if (g_gsb_cap) { g_gsb_cap->ib = b; g_gsb_cap->io = o; g_gsb_cap->it = t; return; }
     int fresh = bc_fresh(); if (!fresh && g_bc.ib == b && g_bc.io == o && g_bc.it == t) return;
     vkCmdBindIndexBuffer(cb, b, o, t); g_bc.ib = b; g_bc.io = o; g_bc.it = t;
+}
+static void bc_vbuf(VkCommandBuffer cb, uint32_t b, VkBuffer buf, VkDeviceSize off) {
+    if (g_gsb_cap) { gsb_draw *e = g_gsb_cap; if (e->nvb < sizeof e->vb / sizeof *e->vb) e->vb[e->nvb++] = (typeof(e->vb[0])){b, buf, off}; else e->ok = -1; return; }   // (in order: a later one for the same binding wins)
+    int fresh = bc_fresh(); if (fresh || g_bc.vb[b] != buf || g_bc.vo[b] != off) { vkCmdBindVertexBuffers(cb, b, 1, &buf, &off); g_bc.vb[b] = buf; g_bc.vo[b] = off; }
 }
 static void set_dynamic(VkCommandBuffer cb) {
     int fresh = bc_fresh();
@@ -58,6 +63,12 @@ static void rd_read(const uint64_t *a, int n) {
     for (int i = 0; i < n; i++) { VkBuffer b, db; VkDeviceSize o, dof; if (!vk_buf_at(a[i], 4, &b, &o)) continue;
         int dup = 0; for (int j = 0; j < ns; j++) dup |= seen[j] == b; if (dup) continue; seen[ns++] = b;
         vk_scratch(4, 4, &db, &dof); VkBufferCopy r = {o, dof, 4}; vk_img_barrier_all(cb); vkCmdCopyBuffer(cb, b, db, 1, &r); vk_img_barrier_all(cb); }
+}
+static int g_rd_prev, g_rd_nwa; static uint64_t g_rd_wa[16];   // the last draw's rasterizer discard, and the storage buffers of its run's vertex stages (prepare_draw)
+static void rd_note(void) {   // a draw of a run of rasterizer discard
+    if (!g_rd_prev) g_rd_nwa = 0;
+    for (int r = 0; r < 16 && g_rd_nwa < 16; r++) { uint64_t x = S.ssbo[0][r].addr; int have = 0; for (int i = 0; i < g_rd_nwa; i++) have |= g_rd_wa[i] == x; if (x && !have) g_rd_wa[g_rd_nwa++] = x; }
+    g_rd_prev = 1;
 }
 // everything a draw needs bound; 0 when the draw cannot be done (logged once per reason)
 // A shader that writes memory: a store through a pointer into a storage buffer, a uniform block (only BufferBlock storage can be written) or an image, an image write, an
@@ -140,9 +151,31 @@ static void texbind(const pkey *k) {
         }
     }
 }
+// DM_VK_SETSPLIT=1 (live): under the same layout, only the run of sets whose handle or dynamic offsets changed is bound again. Adreno's vkCmdBindDescriptorSets
+// took ~22% of the replay thread on Unicorn Overlord's battle map (one load in it), and a draw that moves only its vertex stage's offsets sent the fragment set too
+static void gsb_dyn_get(gsb_dyn *d) {   // what set_dynamic reads of the NVN state (keep the two together)
+    memcpy(d->vp, S.vp[0], sizeof d->vp); d->dnear = S.dnear; d->dfar = S.dfar; memcpy(d->blendc, S.blendc, sizeof d->blendc); memcpy(d->vp_sw, S.vp_sw[0], 4); d->sc = S.sc; d->sc_set = S.sc_set;
+    memcpy(d->sref, S.sref, sizeof S.sref); memcpy(d->smask, S.smask, sizeof S.smask); memcpy(d->swmask, S.swmask, sizeof S.swmask); d->pofs = S.pofs;
+}
+static void gsb_dyn_set(const gsb_dyn *d) {
+    memcpy(S.vp[0], d->vp, sizeof d->vp); S.dnear = d->dnear; S.dfar = d->dfar; memcpy(S.blendc, d->blendc, sizeof d->blendc); memcpy(S.vp_sw[0], d->vp_sw, 4); S.sc = d->sc; S.sc_set = d->sc_set;
+    memcpy(S.sref, d->sref, sizeof S.sref); memcpy(S.smask, d->smask, sizeof S.smask); memcpy(S.swmask, d->swmask, sizeof S.swmask); S.pofs = d->pofs;
+}
+static void bc_sets(VkCommandBuffer cb, VkPipelineLayout layout, int nsets, const VkDescriptorSet *sets, uint32_t ndofs, const uint32_t *dall, const uint32_t *at) {
+    if (!(dbg_draw() & 4) && g_setsplit && !bc_fresh() && g_bc.lay == layout && g_bc.nsets == (uint32_t)nsets && g_bc.ndofs == ndofs) {
+        int lo = -1, hi = -1;
+        for (int i = 0; i < nsets; i++) if (g_bc.sets[i] != sets[i] || memcmp(g_bc.dofs + at[i], dall + at[i], sizeof *dall * (at[i + 1] - at[i]))) { if (lo < 0) lo = i; hi = i; }
+        if (lo >= 0) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (uint32_t)lo, (uint32_t)(hi - lo + 1), sets + lo, at[hi + 1] - at[lo], dall + at[lo]);
+            memcpy(g_bc.sets + lo, sets + lo, sizeof *sets * (size_t)(hi - lo + 1)); memcpy(g_bc.dofs + at[lo], dall + at[lo], sizeof *dall * (at[hi + 1] - at[lo])); } }
+    else if (!(dbg_draw() & 4)) { int fresh = bc_fresh();
+        if (fresh || g_bc.lay != layout || g_bc.nsets != (uint32_t)nsets || g_bc.ndofs != ndofs || memcmp(g_bc.sets, sets, sizeof *sets * (size_t)nsets) || memcmp(g_bc.dofs, dall, sizeof *dall * ndofs)) {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, (uint32_t)nsets, sets, ndofs, dall);
+            g_bc.lay = layout; g_bc.nsets = (uint32_t)nsets; g_bc.ndofs = ndofs; memcpy(g_bc.sets, sets, sizeof *sets * (size_t)nsets); memcpy(g_bc.dofs, dall, sizeof *dall * ndofs); } }
+}
 static int prepare_draw(int prim, int indexed) {
     // DM_VK_CB_DRAWS (read every submission, default 128, 0 = never): the replay is cut every that many draws and what is recorded goes to the GPU at once
     // (vk_cmd_split), so the GPU works on the frame while the rest is replayed instead of after all of it: NEO's Scramble Crossing 36.7 → 15.7 ms a frame
+    if (g_gsb.n && !g_gsb_cap && !g_gsb_fx) vk_sync_end_at(__FILE__, __LINE__);   // any draw outside the batch follows the batch's rasterization (gsb_flush)
     g_cb_draws++;   // the cut itself happens between passes (begin_pass); inside one only with DM_VK_PASS_SPLIT (below): a pass cut in two stores and reloads its attachments
     g_tracing = g_draw_i == g_bis_trace && g_bis_trace >= 0;
     // the change being tried applies to the found draw and every later one (the later draws are refused too: changing one draw alone proves nothing)
@@ -170,10 +203,11 @@ static int prepare_draw(int prim, int indexed) {
     // vertex shader drawing the pre-pass too changed nothing), and a full GPU wait after each submission, explicit barrier bits or a barrier to vertex input
     // did not help; drawing from a copy of the records did, as did a command buffer cut or a transfer read of the written buffer at either end of the run.
     // About +0.45 ms of GPU a frame, 33.2 ms frames held. DM_VK_RD_TOUCH=0 (live, A/B): no read
-    { static int prev; static uint64_t wa[16]; static int nwa; int rd = S.rast_discard; if (!g_x_rdkeep && rd != prev && S.pass_open) vk_sync_end_at(__FILE__, __LINE__);
-      if (rd) { if (!prev) nwa = 0; for (int r = 0; r < 16 && nwa < 16; r++) { uint64_t x = S.ssbo[0][r].addr; int have = 0; for (int i = 0; i < nwa; i++) have |= wa[i] == x; if (x && !have) wa[nwa++] = x; } }
-      else if (prev && g_rd_touch && !S.pass_open) rd_read(wa, nwa);
-      prev = rd; }
+    // A split draw's effects without output (g_gs_split_mode 3) are such a run too, though nothing is discarded: the same pass of their own and the same read.
+    // A batch's rasterization (g_gsb_cap) is recorded while its effects pass is open and drawn by gsb_flush, which makes this run's end and its read itself
+    if (!g_gsb_cap) { int rd = S.rast_discard || g_gs_split_mode == 3; if (!g_x_rdkeep && rd != g_rd_prev && S.pass_open) vk_sync_end_at(__FILE__, __LINE__);
+      if (rd) rd_note();
+      else { if (g_rd_prev && g_rd_touch && !S.pass_open) rd_read(g_rd_wa, g_rd_nwa); g_rd_prev = 0; } }
     // DM_VK_PASS_SPLIT=n (live, 0 = off): a pass is ended after every n of its draws and begun again on the same attachments (every load op LOAD: clears folded into
     // the first part's load ops are not run again), with a cut before it (begin_pass, g_psplit_now), so its first parts reach the GPU while the replay records the rest:
     // DM_VK_CB_DRAWS cuts only between passes, and Unicorn Overlord's battle map draws ~2,030 of its ~3,546 draws in one 1280x720 pass (13.3 ms of GPU, all after its
@@ -181,7 +215,8 @@ static int prepare_draw(int prim, int indexed) {
     // depth buffer begun in an earlier command buffer meets Adreno's stale LRZ (begin_pass). DM_VK_PASS_SPLIT_DEPTH=1 (live, A/B) splits those too, with begin_pass's
     // write-back of a depth texel (lrz_touch) before the second part. The pipeline, dynamic state, sets and buffers are bound again (vk_end_pass, g_cmd_gen); deferred
     // uniform updates stay deferred (the draws read their shadows), as at any cut. Only while vk_cmd_split can still begin a part: otherwise the pass would be cut for nothing
-    if (g_psplit > 0 && g_x_cbdraws > 0 && S.pass_open == 1 && g_pass_draws >= (uint64_t)g_psplit && !S.rast_discard && (!S.daspect || g_psplit_depth)) {
+    if (g_gsb_cap) { if (S.pass_open != 1) return 0; }   // (its effects draw opened no pass: nothing to follow)
+    else if (g_psplit > 0 && g_x_cbdraws > 0 && S.pass_open == 1 && g_pass_draws >= (uint64_t)g_psplit && !S.rast_discard && g_gs_split_mode != 3 && (!S.daspect || g_psplit_depth)) {
         int vk_cmd_parts_left(void); if (vk_cmd_parts_left() > 0) { { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) after %llu draws, depth %d", g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, S.dfmt); }
             vk_sync_end_at(__FILE__, __LINE__); g_psplit_now = 1; } }
     else if (g_psplit > 0 && S.pass_open == 1 && g_pass_draws == (uint64_t)g_psplit && S.daspect && !g_psplit_depth) { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) has depth (format %d): not split", g_sub_pass - 1, S.pass_w, S.pass_h, S.dfmt); }
@@ -293,6 +328,7 @@ static int prepare_draw(int prim, int indexed) {
         g_order_check = 0; vkshader_t *fs = k.raster_discard ? NULL : S.sh[1];
         if (g_pass_wmem || shader_wmem(S.sh[0]) || shader_wmem(fs) || shader_wmem(S.sh[2]) || order_feedback(3)) {
             g_order_ended++; vk_sync_end_at(__FILE__, __LINE__); vk_img_barrier_all(vk_cmd());
+            if (S.rast_discard || g_gs_split_mode == 3) rd_note();   // (a batch drawn at that end closed the run of rasterizer discard: this draw begins the next)
             if (!begin_pass() || !pass_commit()) { g_vkst.skip_rt++; return 0; }
             cb = vk_cmd();
         } else g_order_kept++;
@@ -320,7 +356,8 @@ static int prepare_draw(int prim, int indexed) {
     if(g_vk_sync_level>=2) {
         uint64_t keys[3]={k.key[0],k.raster_discard ? 0:k.key[1],k.key[2]};
         vkshader_t *gs=S.sh[2] ? vk_shader_gs_topo(S.sh[2],(VkPrimitiveTopology)k.topo):NULL;if(gs)keys[2]=gs->key;
-        vk_sync_pass_shader(keys,k.gs_split | k.raster_discard<<2 | k.fdz<<3 | k.dual<<4,k.topo);
+        if(g_gsb_cap){memcpy(g_gsb_cap->keys,keys,sizeof keys);g_gsb_cap->variant=k.gs_split | k.raster_discard<<2 | k.fdz<<3 | k.dual<<4;g_gsb_cap->topo=k.topo;} // counted in the pass that draws it
+        else vk_sync_pass_shader(keys,k.gs_split | k.raster_discard<<2 | k.fdz<<3 | k.dual<<4,k.topo);
         for(int st=0;st<3;++st) if(S.sh[st] && !(st==1 && k.raster_discard)) {
             for(int b=0;b<S.sh[st]->nbind;++b) {
                 const dmsv_bind *r=&S.sh[st]->b[b]; if(r->reg<0||r->reg>=16)continue;
@@ -330,26 +367,22 @@ static int prepare_draw(int prim, int indexed) {
             for(int j=0;j<g_stn[st] && j<32;++j)vk_sync_pass_resource(g_stimg[st][j].pool,g_stimg[st][j].off,g_stimg[st][j].size,1u<<st,1,100);
         }
     }
+    if (g_gsb_cap) { gsb_draw *e = g_gsb_cap; e->p = p;   // a batch's rasterization: the pipeline and the dynamic state's source now, bound by gsb_flush
+        gsb_dyn_get(&e->dyn); }
+    else {
     g_vkst.draws++; if (++g_pass_draws > g_vkst.max_pass_draws) g_vkst.max_pass_draws = g_pass_draws;
     if (p != S.bound_pipe) { uint64_t tb = g_prof_on ? tick() : 0; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); S.bound_pipe = p; if (g_prof_on) g_prof_ns[4] += tick() - tb; }
     set_dynamic(cb);
     if (var == 1) { vkCmdSetDepthBias(cb, 0, 0, 0); memset(&g_bc.po, 0xff, sizeof g_bc.po); }
+    }
     uint32_t at[6] = {0};   // where each set's dynamic offsets start in dall
     for (int i = 0; i < nsets; i++) { at[i] = ndofs; for (int st = 0; st < 3; st++)   // the dynamic offsets: by set, then binding
         if (S.sh[st] && !(st == 1 && k.raster_discard) && S.sh[st]->set == i) { memcpy(dall + ndofs, dofs[i], sizeof(uint32_t) * (size_t)S.sh[st]->ndyn); ndofs += (uint32_t)S.sh[st]->ndyn; } }
     at[nsets] = ndofs;
     for (int i = 0; i < nsets; i++) if (!sets[i]) sets[i] = vk_alloc_set(dsl[i]);   // an absent stage's set: from the empty layout vk_pipeline_layout filled in
-    // DM_VK_SETSPLIT=1 (live): under the same layout, only the run of sets whose handle or dynamic offsets changed is bound again. Adreno's vkCmdBindDescriptorSets
-    // took ~22% of the replay thread on Unicorn Overlord's battle map (one load in it), and a draw that moves only its vertex stage's offsets sent the fragment set too
-    if (!(dbg_draw() & 4) && g_setsplit && !bc_fresh() && g_bc.lay == layout && g_bc.nsets == (uint32_t)nsets && g_bc.ndofs == ndofs) {
-        int lo = -1, hi = -1;
-        for (int i = 0; i < nsets; i++) if (g_bc.sets[i] != sets[i] || memcmp(g_bc.dofs + at[i], dall + at[i], sizeof *dall * (at[i + 1] - at[i]))) { if (lo < 0) lo = i; hi = i; }
-        if (lo >= 0) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, (uint32_t)lo, (uint32_t)(hi - lo + 1), sets + lo, at[hi + 1] - at[lo], dall + at[lo]);
-            memcpy(g_bc.sets + lo, sets + lo, sizeof *sets * (size_t)(hi - lo + 1)); memcpy(g_bc.dofs + at[lo], dall + at[lo], sizeof *dall * (at[hi + 1] - at[lo])); } }
-    else if (!(dbg_draw() & 4)) { int fresh = bc_fresh();
-        if (fresh || g_bc.lay != layout || g_bc.nsets != (uint32_t)nsets || g_bc.ndofs != ndofs || memcmp(g_bc.sets, sets, sizeof *sets * (size_t)nsets) || memcmp(g_bc.dofs, dall, sizeof *dall * ndofs)) {
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, (uint32_t)nsets, sets, ndofs, dall);
-            g_bc.lay = layout; g_bc.nsets = (uint32_t)nsets; g_bc.ndofs = ndofs; memcpy(g_bc.sets, sets, sizeof *sets * (size_t)nsets); memcpy(g_bc.dofs, dall, sizeof *dall * ndofs); } }
+    if (g_gsb_cap) { gsb_draw *e = g_gsb_cap; if (ndofs > GSB_DOFS - g_gsb.ndofs) e->ok = -1;   // the sets and offsets as they are now (the deferred updates' shadows): gsb_flush binds them
+        else { e->lay = layout; e->nsets = (uint32_t)nsets; memcpy(e->sets, sets, sizeof e->sets); e->ndofs = ndofs; e->dofs_at = g_gsb.ndofs; memcpy(g_gsb.dofs + g_gsb.ndofs, dall, sizeof *dall * ndofs); memcpy(e->at, at, sizeof e->at); } }
+    else bc_sets(cb, layout, nsets, sets, ndofs, dall, at);
     // vertex buffers
     for (uint32_t i = 0; i < k.nbind; i++) {
         uint32_t b = k.bind[i].binding; VkBuffer buf; VkDeviceSize off;
@@ -357,7 +390,7 @@ static int prepare_draw(int prim, int indexed) {
         else if (!vk_buf_at(S.vbuf[b].address, 1, &buf, &off)) { buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools"); }
         else if (S.vbuf[b].size) { vkpool_t *vp = vk_pool_of(S.vbuf[b].address, 1); if (vp && S.vbuf[b].address + S.vbuf[b].size > vp->hi && vp->hi < vp->end) vk_cross(2, S.vbuf[b].address, S.vbuf[b].size, vp); }
         if (g_var_now == 5) { buf = vk_zero_buffer(); off = 0; }
-        if (!(dbg_draw() & 2) && b < 17) { int fresh = bc_fresh(); if (fresh || g_bc.vb[b] != buf || g_bc.vo[b] != off) { vkCmdBindVertexBuffers(cb, b, 1, &buf, &off); g_bc.vb[b] = buf; g_bc.vo[b] = off; } }
+        if (!(dbg_draw() & 2) && b < 17) bc_vbuf(cb, b, buf, off);
     }
     (void)indexed;
     return 1;

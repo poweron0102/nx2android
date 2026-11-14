@@ -173,7 +173,7 @@ static void vbuf_bound(VkCommandBuffer cb, uint32_t first, uint32_t nvert, uint3
         if (n > (16u << 20)) { VKRED_ONCE(87, "vertex stream %u: a draw reads %llu bytes of a %llu-byte binding: not bounded", s, (unsigned long long)n, (unsigned long long)sz); continue; }
         VkBuffer b; VkDeviceSize o; uint8_t *p = vk_scratch(n, 16, &b, &o);
         vk_ubd_read(S.vbuf[s].address, sz, p); memset(p + sz, 0, (size_t)(n - sz));
-        vkCmdBindVertexBuffers(cb, s, 1, &b, &o); g_bc.vb[s] = b; g_bc.vo[s] = o;
+        if (g_gsb_cap) bc_vbuf(cb, s, b, o); else { vkCmdBindVertexBuffers(cb, s, 1, &b, &o); g_bc.vb[s] = b; g_bc.vo[s] = o; }
         if (g_vbound_n++ < 8) VKLOG("vertex stream %u: draw of %u vertices from %u (shader %016llx) reads %llu bytes past its bound %llu: bound as a copy padded with zeros",
                                     s, nvert, first, (unsigned long long)vsh->key, (unsigned long long)(n - sz), (unsigned long long)sz);
     }
@@ -201,7 +201,7 @@ static int mdi_group(uint64_t cnt, uint64_t ind, int i, int max, int stride, int
     return 0;
 }
 // GS stores on Adreno run once per possible output vertex. Keep their effects in
-// a discarded one-output pass, then rasterize without the stores. On NieR's index
+// a pass of one-invocation draws without output (gs_fx), then rasterize without the stores. On NieR's index
 // builders this changed three copies of each triangle to one and recovered the
 // colour pass without changing depth comparisons. Indirect arguments, XFB, user
 // UBO/image aliases and VS memory effects stay on the original path.
@@ -243,7 +243,94 @@ static int gs_split_draw(int prim, uint64_t indirect, uint64_t ibuf, uint64_t in
     if (g_gs_split_mode || indirect || g_tf_on || g_bc_slot >= 0 || !S.sh[0] || S.sh[0]->xfb || shader_wmem(S.sh[0]) || g_spv_alt) return 0;
     vkshader_t *gs = vk_shader_gs_topo(S.sh[2], topo(prim == 7 ? 4 : prim));
     if (!gs || (S.sh[1] && (S.sh[1]->in_locs & ~gs->out_locs))) return 0;
-    return vk_shader_gs_split_ready(gs) && gs_split_inputs_safe(gs, ibuf, in);
+    g_gsb_gs = gs; return vk_shader_gs_split_ready(gs) && gs_split_inputs_safe(gs, ibuf, in);
+}
+// A run of split draws as one batch. Each draw's effects go into one pass as they are replayed (gs_fx), and its rasterization is recorded (prepare_draw with g_gsb_cap:
+// the pipeline, the sets with the deferred updates' shadows as they are at that point, buffers and dynamic state) and drawn by gsb_flush where that pass ends, whatever
+// ends it (vk_end_pass), in one pass on the same targets after one barrier and one read of the run's buffers. Draw i's rasterization then follows the effects of the
+// draws after it, so a draw joins only while that changes nothing either can see:
+// - the effects write only the geometry stage's storage buffers (spv_gs_split; the vertex stage writes nothing, gs_split_draw) and read only buffers: no image, so no
+//   target the rasterization before them writes;
+// - the rasterization writes only the targets (its fragment shader writes no memory), and nothing it reads through a buffer (indices, vertex streams, each stage's
+//   uniform and storage buffers) overlaps a buffer the batch's effects write. A fragment stage's sampled images are no buffer; any other binding that may conceal one
+//   (texel buffers, handles or addresses read from memory) keeps the draw out;
+//   The ranges the waiting draws read are kept (g_gsb.r); a draw whose effects write into one of them begins a new batch, after the open one is drawn.
+// The effects keep their order among themselves, and so do the rasterizations. Anything else replayed in between (another draw, a clear, a barrier, a copy, a dispatch,
+// new targets) ends the pass first and so follows the whole batch.
+static int gsb_range(uint64_t a, uint64_t n, uint64_t (*r)[2], int *nr) {   // 0: a bound range of unknown size, or too many
+    if (!a) return 1;
+    if (!n || n > UINT64_MAX - a || *nr == 64) return 0;
+    r[*nr][0] = a; r[(*nr)++][1] = n; return 1;
+}
+static int gsb_reads(const vkshader_t *s, int st, uint64_t (*r)[2], int *nr) {   // the buffers a stage reads; 0: a binding that may conceal one
+    for (int i = 0; s && i < s->nbind; i++) { const dmsv_bind *b = s->b + i;
+        if (b->kind == RK_SUPPORT || b->kind == RK_DRV || b->kind == RK_C1) continue;
+        if (st == 1 && (b->kind == RK_TEX || b->kind == RK_TEX_C2A || b->kind == RK_TEX_UBO || b->kind == RK_TEXD || b->kind == RK_SAMPD)) continue;
+        if (b->reg < 0 || b->reg >= 16) return 0;
+        if (b->kind == RK_CBUF || b->kind == RK_UBO_PTR) { if (!gsb_range(S.ubo[st][b->reg].addr, S.ubo[st][b->reg].size, r, nr)) return 0; }
+        else if (b->kind == RK_SBUF) { if (st != 2 && !gsb_range(S.ssbo[st][b->reg].addr, S.ssbo[st][b->reg].size, r, nr)) return 0; }   // (the geometry stage's: the effects' writes, which its outputs do not depend on)
+        else return 0;
+    }
+    return 1;
+}
+static int gsb_join(uint64_t ibuf, uint64_t in) {   // 1: the split draw being replayed is drawn as part of a batch (the open one, or a new one after the open one is drawn)
+    vkshader_t *gs = g_gsb_gs;
+    if (!g_gs_batch || g_x_rdkeep || g_bis_on || g_bis_trace >= 0 || dbg_draw() || shader_wmem(S.sh[1])) return 0;
+    uint64_t rd[64][2], wr[GSB_W][2]; int nrd = 0, nwr = 0;
+    for (int i = 0; i < gs->nbind; i++) if (gs->b[i].kind == RK_SBUF) { const p_bind_buf *w = &S.ssbo[2][gs->b[i].reg]; int have = 0;   // (gs_split_inputs_safe: each has an address and a size)
+        for (int j = 0; j < nwr; j++) have |= wr[j][0] == w->addr && wr[j][1] == w->size;
+        if (!have) { if (nwr == GSB_W) return 0; wr[nwr][0] = w->addr; wr[nwr++][1] = w->size; } }
+    if (!gsb_range(ibuf, in, rd, &nrd)) return 0;
+    for (int v = 0; v < 16; v++) if (!gsb_range(S.vbuf[v].address, S.vbuf[v].size, rd, &nrd)) return 0;
+    if (!gsb_reads(S.sh[0], 0, rd, &nrd) || !gsb_reads(gs, 2, rd, &nrd) || !gsb_reads(S.sh[1], 1, rd, &nrd)) return 0;
+    for (int j = 0; j < nrd; j++) for (int q = 0; q < nwr; q++) if (gs_ranges_overlap(wr[q][0], wr[q][1], rd[j][0], rd[j][1])) return 0;   // its own (gs_split_inputs_safe: the vertex stage's)
+    if (g_gsb.n) {   // what it writes against what the waiting draws read
+        int why = g_gsb.n == GSB_MAX || g_gsb.ndofs > GSB_DOFS - 3 * 96 || g_gsb.nr + nrd > GSB_R ? 2 : 0;
+        for (int q = 0; !why && q < nwr; q++) if (wr[q][0] < g_gsb.rhi && g_gsb.rlo < wr[q][0] + wr[q][1])
+            for (int j = 0; j < g_gsb.nr; j++) if (gs_ranges_overlap(wr[q][0], wr[q][1], g_gsb.r[j][0], g_gsb.r[j][1])) { why = 1;
+                static int said; if (said++ < 4) VKLOG("split geometry batch of %d ended: a draw's effects write %#llx +%llu, which a waiting draw reads (%#llx +%llu)", g_gsb.n, (unsigned long long)wr[q][0], (unsigned long long)wr[q][1], (unsigned long long)g_gsb.r[j][0], (unsigned long long)g_gsb.r[j][1]);
+                break; }
+        if (why) { if (why == 1) g_gsb_wr++; else g_gsb_full++; vk_sync_end_at(__FILE__, __LINE__); }   // the open batch is drawn; this draw begins the next
+    }
+    if (!g_gsb.n) { g_gsb.nr = 0; g_gsb.rlo = UINT64_MAX; g_gsb.rhi = 0; }
+    g_gsb.r0 = g_gsb.nr;
+    for (int j = 0; j < nrd; j++) { unsigned h = (unsigned)((rd[j][0] >> 6 ^ rd[j][1]) * 2654435761u) >> 24; int at = g_gsb.rc[h];   // a range the batch already has (shared streams and constants) is not put again
+        if (at < g_gsb.nr && g_gsb.r[at][0] == rd[j][0] && g_gsb.r[at][1] == rd[j][1]) continue;
+        g_gsb.rc[h] = (uint16_t)g_gsb.nr; g_gsb.r[g_gsb.nr][0] = rd[j][0]; g_gsb.r[g_gsb.nr++][1] = rd[j][1];
+        if (rd[j][0] < g_gsb.rlo) g_gsb.rlo = rd[j][0]; if (rd[j][0] + rd[j][1] > g_gsb.rhi) g_gsb.rhi = rd[j][0] + rd[j][1]; }
+    return 1;
+}
+static void gs_fx(int discard) { g_gs_split_mode = g_gs_fx_discard ? 1 : 3; S.rast_discard = g_gs_fx_discard || discard; }   // a split draw's effects: discard the game's own, or the one point's
+static void gsb_fx(void) { g_gsb_fx = 1; gs_fx(0); }   // the effects draw, into the batch's effects pass
+static void gsb_cap_begin(void) { g_gsb_fx = 0; g_gs_split_mode = 2; S.rast_discard = 0; g_gsb_cap = &g_gsb.d[g_gsb.n]; memset(g_gsb_cap, 0, sizeof *g_gsb_cap); }   // then its rasterization, recorded
+static void gsb_cap_end(void) { gsb_draw *e = g_gsb_cap; g_gsb_cap = NULL; g_gs_split_mode = 0; if (e->ok == 1) { g_gsb.ndofs += e->ndofs; g_gsb.n++; g_gsb_draws++; g_gsb_verts += (uint64_t)e->count * e->inst; } }
+static int gsb_cap_draw(int indexed, uint32_t count, uint32_t inst, uint32_t first, int32_t vofs, uint32_t binst) {   // 1: the draw call went to the batch
+    gsb_draw *e = g_gsb_cap; if (!e) return 0;
+    e->indexed = (uint32_t)indexed; e->count = count; e->inst = inst; e->first = first; e->vofs = vofs; e->binst = binst; if (!e->ok) e->ok = 1; return 1;
+}
+static void gsb_flush(void) {   // from vk_end_pass, the batch's effects pass just ended
+    int n = g_gsb.n; g_gsb.n = 0; g_gsb.ndofs = 0;   // (the pass below ends through vk_end_pass too)
+    // The ranges the drawn rasterizations read go; those of an effects draw being replayed (its pass ended under it: an order-only barrier, prepare_draw) stay, for its own rasterization
+    if (g_gsb_fx) { memmove(g_gsb.r, g_gsb.r + g_gsb.r0, sizeof *g_gsb.r * (size_t)(g_gsb.nr - g_gsb.r0)); g_gsb.nr -= g_gsb.r0; } else g_gsb.nr = 0;
+    g_gsb.r0 = 0; g_gsb.rlo = UINT64_MAX; g_gsb.rhi = 0; memset(g_gsb.rc, 0xff, sizeof g_gsb.rc);
+    for (int j = 0; j < g_gsb.nr; j++) { if (g_gsb.r[j][0] < g_gsb.rlo) g_gsb.rlo = g_gsb.r[j][0]; if (g_gsb.r[j][0] + g_gsb.r[j][1] > g_gsb.rhi) g_gsb.rhi = g_gsb.r[j][0] + g_gsb.r[j][1]; }
+    VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb); vk_sync_gs_mark(cb, 1);
+    if (g_rd_touch) rd_read(g_rd_wa, g_rd_nwa);   // the run of rasterizer discard ends here (prepare_draw)
+    g_rd_prev = 0;
+    if (!begin_pass() || !pass_commit()) { g_vkst.skip_rt += (uint64_t)n; vk_sync_end_at(__FILE__, __LINE__); return; }
+    cb = vk_cmd(); gsb_dyn now; gsb_dyn_get(&now); int rd = S.rast_discard; S.rast_discard = 0;
+    for (int i = 0; i < n; i++) { const gsb_draw *e = &g_gsb.d[i];
+        if (g_vk_sync_level >= 2) vk_sync_pass_shader(e->keys, e->variant, e->topo);
+        g_vkst.draws++; if (++g_pass_draws > g_vkst.max_pass_draws) g_vkst.max_pass_draws = g_pass_draws;
+        if (e->p != S.bound_pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, e->p); S.bound_pipe = e->p; }
+        gsb_dyn_set(&e->dyn); set_dynamic(cb);
+        bc_sets(cb, e->lay, (int)e->nsets, e->sets, e->ndofs, g_gsb.dofs + e->dofs_at, e->at);
+        for (uint32_t v = 0; v < e->nvb; v++) bc_vbuf(cb, e->vb[v].b, e->vb[v].buf, e->vb[v].off);
+        if (e->indexed) { bc_index(cb, e->ib, e->io, e->it); vkCmdDrawIndexed(cb, e->count, e->inst, 0, e->vofs, e->binst); }
+        else vkCmdDraw(cb, e->count, e->inst, e->first, e->binst);
+    }
+    gsb_dyn_set(&now); S.rast_discard = rd; g_gsb_batches++;
+    vk_sync_end_at(__FILE__, __LINE__);
 }
 // Indirect quad draws: Vulkan has no quads, and the vertex count of an indirect draw is in GPU memory, often written by the game's compute shaders in the same submission
 // (Fire Emblem: Three Houses' particles: its compute VM writes the records, and they were drawn as a triangle list of the quads' vertices, so every quad lost a triangle
@@ -304,7 +391,8 @@ static void draw(const p_draw *d) {
     graphics_cpu_ready();
     if (gs_split_draw(d->prim, d->ind, 0, 0)) {
         int discard = S.rast_discard;
-        g_gs_split_mode = 1; S.rast_discard = 1; draw(d);
+        if (!discard && gsb_join(0, 0)) { gsb_fx(); draw(d); gsb_cap_begin(); draw(d); gsb_cap_end(); return; }
+        gs_fx(discard); draw(d);
         vk_sync_end_at(__FILE__, __LINE__); vk_img_barrier_all(vk_cmd());
         vk_sync_gs_mark(vk_cmd(), !discard);
         S.rast_discard = discard;
@@ -347,7 +435,7 @@ static void draw(const p_draw *d) {
         vbuf_bound(cb, (uint32_t)d->first, nq * 4, (uint32_t)d->base_instance, inst);
         if (g_tf_on && S.sh[0] && S.sh[0]->xfb) VKRED_ONCE(85, "quads under transform feedback: not captured");
         VkBuffer qb = quad_index_buffer(&nq);
-        bc_index(cb, qb, 0, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, nq * 6, inst, 0, g_var_now == 4 ? 0 : d->first, (uint32_t)d->base_instance); return; }
+        bc_index(cb, qb, 0, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok && !gsb_cap_draw(1, nq * 6, inst, 0, g_var_now == 4 ? 0 : d->first, (uint32_t)d->base_instance)) vkCmdDrawIndexed(cb, nq * 6, inst, 0, g_var_now == 4 ? 0 : d->first, (uint32_t)d->base_instance); return; }
     if (prim == 2) VKRED_ONCE(54, "line loops drawn as line strips");
     vbuf_bound(cb, (uint32_t)d->first, (uint32_t)d->count, (uint32_t)d->base_instance, inst);
     if (g_bc_slot >= 0) {   // DrawTransformFeedback of a geometry shader's capture: its vertex count is the counter's bytes over the stream's stride
@@ -360,7 +448,7 @@ static void draw(const p_draw *d) {
             { static int n; if (n++ < 6) VKLOG("transform feedback: DrawTransformFeedback by the counter of control buffer %#llx, stride %u%s", (unsigned long long)g_tf_ctl[g_bc_slot].ctl, st, xf == 2 ? ", captured again" : ""); } }
         return;
     }
-    if (!(dbg_draw() & 1) && g_ok) { int xf = xfb_begin(cb); vkCmdDraw(cb, (uint32_t)d->count, inst, (uint32_t)d->first, (uint32_t)d->base_instance); if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst, xf); }
+    if (!(dbg_draw() & 1) && g_ok && !gsb_cap_draw(0, (uint32_t)d->count, inst, (uint32_t)d->first, 0, (uint32_t)d->base_instance)) { int xf = xfb_begin(cb); vkCmdDraw(cb, (uint32_t)d->count, inst, (uint32_t)d->first, (uint32_t)d->base_instance); if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst, xf); }
 }
 static void draw_idx(const p_draw_idx *d) {
     graphics_updates_ready();
@@ -368,7 +456,8 @@ static void draw_idx(const p_draw_idx *d) {
     uint64_t index_bytes = (uint64_t)(uint32_t)d->count * (d->itype == 0 ? 1u : d->itype == 1 ? 2u : 4u);
     if (gs_split_draw(d->prim, d->ind, d->ibuf, index_bytes)) {
         int discard = S.rast_discard;
-        g_gs_split_mode = 1; S.rast_discard = 1; draw_idx(d);
+        if (!discard && gsb_join(d->ibuf, index_bytes)) { gsb_fx(); draw_idx(d); gsb_cap_begin(); draw_idx(d); gsb_cap_end(); return; }
+        gs_fx(discard); draw_idx(d);
         vk_sync_end_at(__FILE__, __LINE__); vk_img_barrier_all(vk_cmd());
         vk_sync_gs_mark(vk_cmd(), !discard);
         S.rast_discard = discard;
@@ -418,10 +507,10 @@ static void draw_idx(const p_draw_idx *d) {
     if (d->ind) { VkBuffer b; VkDeviceSize o; bc_index(cb, ib, io, it); if (!vk_buf_at(d->ind, mcb ? (uint64_t)d->mdi_stride * (uint64_t)d->mdi_max : 20, &b, &o)) VKRED_ONCE(97, "indexed indirect draw arguments outside the memory pools");
         else if (!(dbg_draw() & 1) && g_ok) { if (mcb) vkCmdDrawIndexedIndirectCount(cb, b, o, mcb, mco, (uint32_t)d->mdi_max, (uint32_t)d->mdi_stride); else vkCmdDrawIndexedIndirect(cb, b, o, 1, 20); } return; }
     if (prim == 7) { VkBuffer b; VkDeviceSize o; int n = quad_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, &b, &o); if (!n) return;
-        bc_index(cb, b, o, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance); return; }
+        bc_index(cb, b, o, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok && !gsb_cap_draw(1, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance)) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance); return; }
     if (io % isz) { VKRED_ONCE(57, "index buffer offset not aligned to its index size"); return; }
     bc_index(cb, ib, io, it);
-    if (!(dbg_draw() & 1) && g_ok) { int xf = xfb_begin(cb); vkCmdDrawIndexed(cb, (uint32_t)d->count, inst, 0, d->base_vertex, (uint32_t)d->base_instance); if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst, xf); }
+    if (!(dbg_draw() & 1) && g_ok && !gsb_cap_draw(1, (uint32_t)d->count, inst, 0, d->base_vertex, (uint32_t)d->base_instance)) { int xf = xfb_begin(cb); vkCmdDrawIndexed(cb, (uint32_t)d->count, inst, 0, d->base_vertex, (uint32_t)d->base_instance); if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst, xf); }
 }
 static nvn_hmap g_cpipes = {.klen = 24};   // {shader, its integer-texel bindings}
 static pthread_mutex_t g_cpipe_mu = PTHREAD_MUTEX_INITIALIZER;   // the replay thread and compute_warm

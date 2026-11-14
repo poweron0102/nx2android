@@ -130,22 +130,34 @@ The shader translator's existing native-perspective compensation rule accepts ei
 Opaque NVN sampler objects keep all sampler parameters after an eight-byte header, within the smallest public object's storage. Engines may hash the bytes after that header before calling `SamplerCompare`. Putting filtering or wrap parameters in the skipped header makes different sampler states collide, defeats cache reuse and can exhaust the game's descriptor pool. In Odyssey, duplicate entries accumulated during extended play and repeated scene loads, exhausted the sampler pool and returned sampler ID 0, producing ground grid artifacts. The builder, initializer, comparison, getters and both graphics backends share the same parameter structure; this layout rule does not change filtering defaults.
 
 On Adreno, eligible direct geometry draws separate buffer effects from rasterization
-(`gfx_vk_gs_split.c`, `gfx_vk_shader.c`, `gfx_vk_exec.c`). A discarded, single-output
-point shader runs the guest memory writes with singleton subgroups; a second shader
-retains the original primitive output but removes buffer stores and atomic writes.
-A pass boundary and memory barrier separate them. This avoids repeated index-buffer
+(`gfx_vk_gs_split.c`, `gfx_vk_shader.c`, `gfx_vk_exec.c`). An effects shader of one
+possible output vertex, which emits nothing, runs the guest memory writes with
+singleton subgroups; a second shader retains the original primitive output but
+removes buffer stores and atomic writes. The effects draw runs without rasterizer
+discard, since nothing reaches the rasterizer: Turnip on Adreno 725 ran the geometry
+stages of a rasterizer-discard pipeline at about three times the cost (NieR:Automata's
+220 effects draws: 11.2 ms a frame as one discarded point each, 3.0 ms without output
+or discard). `DM_VK_GS_FX_DISCARD=1` restores the single discarded point live.
+A pass boundary and memory barrier separate the two phases. Consecutive eligible
+draws form a batch: their effects share one pass, and their rasterization, recorded
+as Vulkan handles while each draw is replayed, follows in one pass after one barrier.
+A draw whose effects write a buffer range that a waiting rasterization reads begins
+a new batch, and anything else replayed in between ends the pass and so follows the
+whole batch. `DM_VK_GS_BATCH=0` draws one split draw at a time, live (two passes and
+their barriers per draw). The split avoids repeated index-buffer
 appends observed with three-output software geometry passthrough on both Turnip and
 Qualcomm's driver. The SPIR-V analysis rejects mutable data reaching raster outputs
 or control flow, including through local memory, helper parameters/returns and
 subgroup operations. Unsupported pointer aliases, extension instructions, XFB,
 images and user UBOs retain the original path, as do indirect draws, captured command
 blocks, single-output geometry and vertex shaders with memory effects. Devices
-without geometry PointSize support also retain the original path. Both immutable shader modules must
-exist before either pass is selected. Pipeline keys distinguish the two phases;
+without geometry PointSize support also retain the original path. All three immutable shader modules
+(both effects forms and the raster form) must exist before either pass is selected. Pipeline keys distinguish them;
 the GS buffers must not overlap vertex/index fetch or the VS's direct buffer reads,
 and VS textures or indirect handles conservatively retain the original path.
-PPE3 invalidates older prewarm records. The effects shader writes PointSize, and
-discarded pipelines invalidate cached stencil state before the next raster draw.
+PPE3 invalidates older prewarm records. The single-point effects shader writes PointSize, and
+discarded pipelines invalidate cached stencil state before the next raster draw. Effects
+pipelines are never built late: a skipped effects draw would lose its writes.
 The split is off unless a profile sets `env DM_VK_GS_SPLIT=1` (NieR:Automata), and runs only on
 Adreno (vendor 0x5143, Qualcomm's driver or Turnip); `DM_VK_GS_SPLIT=0` restores the original path live
 for diagnosis. Likewise the first-use upload of CPU-filled uncompressed 2D textures (`gfx_vk_tex.c`

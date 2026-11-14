@@ -44,6 +44,8 @@ static void exec_begin(int continuing) {   // internal segments retain the curre
     static int inited; if (!inited) { inited = 1; state_reset(); crash_add_note_hook(build_dump); prewarm_start(); compute_warm_start(); }
     if (!continuing) { g_rc_npend = 0; g_rc_skip = 0; }
     { void vk_tex_release_drain(void); vk_tex_release_drain(); }   // Finalized textures' CPU-written marks that no queued job needs any more (gfx_vk_tex.c)
+    if (!continuing) { void vk_tex_evict_idle(void); vk_tex_evict_idle();   // after a sweep: the images of textures not looked up lately go (gfx_vk_tex.c)
+        vbuf_join_trim(); }   // the copies of vertex buffers across a chunk's end not bound lately
     if (g_gsb.n) { VKRED_ONCE(113, "a submission ended with %d batched rasterization draws not drawn", g_gsb.n); g_gsb.n = 0; }   // (every pass end draws them: not expected)
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; g_set_epoch++; x_read();
     if (g_prof_on) { extern uint64_t g_pkg_ns, g_pkg_n; memset(g_prof_ns, 0, sizeof g_prof_ns); g_prof_t0 = tick(); g_prof_pkg0 = g_pkg_ns; g_prof_npkg0 = g_pkg_n; g_prof_pipes0 = g_vkst.pipes_built; }

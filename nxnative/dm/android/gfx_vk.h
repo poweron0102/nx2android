@@ -108,11 +108,14 @@ struct vkimg {
     uint8_t family_formats, family_closed;   // logical family members already shared; packaged metadata prevents adding new formats
     int packaged;                   // filled from guest memory (deswizzled upload), re-uploaded when its pages change
     uint64_t pkg_stamp; const void *pkg_span; uint64_t pkg_seen;
-    uint64_t pkg_hash;              // hash of the guest bytes it was last uploaded from: pages written around it with its own bytes unchanged keep what the GPU wrote (gfx_vk_tex.c vk_tex)
+    uint64_t *pkg_subh; unsigned pkg_nsub;   // per level and layer (one entry for a texture uploaded whole), a hash of the guest bytes it was last uploaded from: pages written
+                                    // around it with its own bytes unchanged keep what the GPU wrote, and only the levels and layers whose pages were written go up again (gfx_vk_tex.c pkg_upload_)
     const uint8_t *pkg_mem; size_t pkg_len; uint64_t pkg_used; int pkg_released;   // its storage, the present it was last drawn at, protection given up (vk_tex_sweep)
     uint64_t pkg_vgen; int pkg_sparse;   // a texture of a sparse virtual pool (read through its page table, nvn_sparse_copy): the mapping generation at its upload
     uint64_t used;                  // the present it was last looked up at (vk_tex: evict_overlaps)
     int looked;                     // looked up inside a submission once (vk_tex: its first use, when its content is decided; a lookup outside one records nothing)
+    uint64_t vk_bytes;              // the driver's memory for it (vkGetImageMemoryRequirements): the texture budget and the memory line (gfx_vk_tex.c vk_tex_evict_idle, mem_line)
+    int refill;                     // made again after the idle sweep dropped its image: filled from its storage at its first use, whatever texture object looks it up (vk_tex)
     uint64_t rt_last, rt_frames;     // as an attachment: 1 + the present it was last drawn in, and in how many presents in a row up to it (gfx_vk_exec.c async_pipe)
     uint64_t fdz_frame;             // depth images: 1 + the present at which a fragment shader that replaces depth last wrote it (gfx_vk_exec.c fdz)
     int gpu_w;                      // the GPU wrote it: an attachment, a storage image, a copy or clear destination (gfx_vk_exec.c); lin_copy keeps that until the CPU writes its storage

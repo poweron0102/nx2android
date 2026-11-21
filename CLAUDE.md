@@ -25,3 +25,7 @@ The skills in `.claude/skills/` (nx2android-dev, switch-android-port) hold the f
 - Never attach or upload the bundle zips by hand. Publishing a release runs `.github/workflows/release-windows.yml`, `release-macos.yml` and `release-linux.yml` (both Linux cpus, x64 and arm64), which build the zips on GitHub's runners and attach them (`--clobber` replaces a zip of the same name). After publishing, watch the three runs and check that all four zips are on the release. For a test build of a branch: `gh workflow run release-windows.yml --ref <branch> --repo shirai91/nx2android` (artifact `nx2android-windows`), likewise `release-linux.yml` (artifacts `nx2android-linux-x64`, `nx2android-linux-arm64`).
 - Every `gh` command takes `--repo shirai91/nx2android`: `gh` in this checkout defaults to seedds/nxnative, which is not this project.
 - The hook `.claude/hooks/release_guard.py` (`.claude/settings.json`) refuses `gh release create|upload|edit` without that `--repo` or with a zip, and a release tag that is not `v` + the version in `porter/__init__.py`.
+
+## Local NieR:Automata tests
+
+Before operating the phone or replaying the menus, read `LOCAL_SETUP.txt`, including its validated replay procedure.

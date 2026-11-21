@@ -8,7 +8,12 @@
 #include "game_profile.h"   // constants of the current game profile (generated from dm/games/<id>/game.tsv, chosen by the Makefile's GAME)
 
 #define MAX_MOD 128   // the profile's modules (up to 8) and the NROs a game loads at run time (Super Smash Bros. Ultimate: 98)
+#ifdef DM_ANDROID
+extern int g_dm_log_disabled;   // DM_LOG=0 at Android startup skips formatting and file writes.
+#define LOG(...) do { if (!g_dm_log_disabled) { fprintf(stderr, "[dm] " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+#else
 #define LOG(...) do { fprintf(stderr, "[dm] " __VA_ARGS__); fputc('\n', stderr); } while (0)
+#endif
 #define die(...) do { LOG("FATAL " __VA_ARGS__); abort(); } while (0)
 
 // Object-format differences for inline assembly and registration tables (Android port: ELF instead of Mach-O).

@@ -81,8 +81,13 @@ metadata too; the compressed-image harness accepts the combined attachment type.
 - **Once-only geometry effects on Adreno.** Three-output software geometry
   passthrough appended each visible triangle three times on both Turnip and the
   Qualcomm driver, overflowing the following mesh's index range. Separate a
-  discarded, single-point memory pass from a pure raster pass, with a barrier
-  between them. Scalarize guest subgroup operations only in the effects pass.
+  one-invocation memory pass that outputs nothing from a pure raster pass, with a
+  barrier between them. Scalarize guest subgroup operations only in the effects pass.
+  The effects run without rasterizer discard: on a Poco F5 (Turnip, Adreno 725) at
+  the Desert Zone, the ~220 effects draws a frame took 11.2 ms of GPU as one
+  discarded point each and 3.0 ms without output or discard (GPU p50 36.3 ->
+  27.9 ms a frame with that alone, before batching); `DM_VK_GS_FX_DISCARD=1`
+  restores the discarded point live.
   A conservative data-flow check requires raster outputs and control flow to be
   independent of mutable buffers. Off by default: this profile's `env
   DM_VK_GS_SPLIT=1` enables it on Adreno only; `DM_VK_GS_SPLIT=0` provides a live A/B. Original depth

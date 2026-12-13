@@ -299,6 +299,7 @@ DM_VK_FLIPY	bool		debug	live	gfx_vk_exec.c	the old clip-space y convention (pict
 DM_VK_FMT_4444	bool	0	profile	start	gfx_vk_tex.c	1 = NVN RGBA4 textures (format 0x39) get VK_FORMAT_A4B4G4R4_UNORM_PACK16 where the device samples it, not the 16-bit table value (64033, not a format); Star Ocean First Departure R's UI text
 DM_VK_FRONT	int		debug	start	gfx_vk_exec.c	2`
 DM_VK_GRAPHICS_STORAGE_WRITE	bool	0	profile	start	gfx_vk_exec_descriptors.inc	1 = disable descriptor-set memoization and mark bound storage buffers GPU-written for graphics shaders that write memory, so later CPU-decoded bindless handles see their writes
+DM_VK_GS_FX_DISCARD	bool		debug	live	gfx_vk_exec.c	`1` = a split geometry draw's effects as one discarded point with rasterizer discard, as before; default: the effects variant that outputs nothing, without discard (Turnip on Adreno 725 ran the geometry stages of a discard pipeline about three times slower)
 DM_VK_GS_SPLIT	bool	0	profile	live	gfx_vk_exec.c	1 = split geometry-shader draws (gfx_vk_gs_split.c)
 DM_VK_GS_SPLIT_BATCH	bool	1	debug	live	gfx_vk_exec.c	0 = run each split geometry-shader draw in its own pass instead of batching effects into one attachment-less pass (A/B)
 DM_VK_IMG_BLOCKS	bool		debug	start	gfx_vk_core.c	small images take a slot of a shared memory block (default); 0: every image gets memory of its own (A/B)

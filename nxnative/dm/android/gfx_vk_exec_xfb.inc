@@ -202,7 +202,7 @@ static int mdi_group(uint64_t cnt, uint64_t ind, int i, int max, int stride, int
     return 0;
 }
 // GS stores on Adreno run once per possible output vertex. Keep their effects in
-// a discarded one-output pass, then rasterize without the stores. On NieR's index
+// a pass of one-invocation draws without output (gs_fx), then rasterize without the stores. On NieR's index
 // builders this changed three copies of each triangle to one and recovered the
 // colour pass without changing depth comparisons. Indirect arguments, XFB, user
 // UBO/image aliases and VS memory effects stay on the original path.
@@ -447,6 +447,7 @@ static int gs_batch_enqueue(vkshader_t *gs, int is_idx, const p_draw *d, const p
     if (is_idx) e->u.di = *di; else e->u.d = *d;
     return 1;
 }
+static void gs_fx(int discard) { g_gs_split_mode = g_gs_fx_discard ? 1 : 3; S.rast_discard = g_gs_fx_discard || discard; }   // a split draw's effects (g_gs_fx_discard): discard the game's own, or the one point's
 static void gs_batch_flush(void) {
     int n = g_gs_qn;
     if (!n || g_gs_flushing) return;
@@ -471,8 +472,8 @@ static void gs_batch_flush(void) {
     int sv_dclamp = S.depth_clamp, sv_rdisc = S.rast_discard, sv_prestart = S.prim_restart;
     uint32_t sv_binst = g_draw_binst;
     int sv_mode = g_gs_split_mode;
-    // Canonical discarded state: rasterization, attachments and FS are inactive.
-    S.sh[1] = NULL; S.rast_discard = 1; S.depth_clamp = 0;
+    // Canonical effects state: attachments and FS are inactive; rasterization too, unless the effects variant outputs nothing (gs_fx: then no discard).
+    S.sh[1] = NULL; S.rast_discard = g_gs_fx_discard; S.depth_clamp = 0;
     memset(&S.poly, 0, sizeof S.poly); S.poly.front = 1; S.poly.mode = 2;
     memset(&S.ds, 0, sizeof S.ds); memset(&S.ms, 0, sizeof S.ms);
     S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 1; S.vp[0][3] = 1; S.dnear = 0; S.dfar = 1;
@@ -496,7 +497,7 @@ static void gs_batch_flush(void) {
         memcpy(S.vstream, e->vstream, sizeof S.vstream);
         memcpy(S.vbuf, e->vbuf, sizeof S.vbuf);
         S.prim_restart = e->prim_restart;
-        g_gs_split_mode = 1;
+        gs_fx(0);
         if (e->is_idx) draw_idx(&e->u.di); else draw(&e->u.d);
     }
     g_gs_split_mode = sv_mode;
@@ -586,7 +587,7 @@ static void draw(const p_draw *d) {
             g_gs_split_mode = 2; draw(d); g_gs_split_mode = 0;
             if (S.pass_open == 1 && !gs_batch_enqueue(gs, 0, d, NULL, 0, 0)) {
                 vk_end_pass();
-                g_gs_split_mode = 1; S.rast_discard = 1; draw(d);
+                gs_fx(0); draw(d);
                 vk_end_pass(); vk_img_barrier_all(vk_cmd());
                 S.rast_discard = 0; g_gs_split_mode = 0;
             }
@@ -596,7 +597,7 @@ static void draw(const p_draw *d) {
         graphics_updates_ready();
         graphics_cpu_ready();
         int discard = S.rast_discard;
-        g_gs_split_mode = 1; S.rast_discard = 1; draw(d);
+        gs_fx(discard); draw(d);
         vk_end_pass(); vk_img_barrier_all(vk_cmd());
         S.rast_discard = discard;
         if (!discard) { g_gs_split_mode = 2; draw(d); }
@@ -675,7 +676,7 @@ static void draw_idx(const p_draw_idx *d) {
             g_gs_split_mode = 2; draw_idx(d); g_gs_split_mode = 0;
             if (S.pass_open == 1 && !gs_batch_enqueue(gs, 1, NULL, d, d->ibuf, index_bytes)) {
                 vk_end_pass();
-                g_gs_split_mode = 1; S.rast_discard = 1; draw_idx(d);
+                gs_fx(0); draw_idx(d);
                 vk_end_pass(); vk_img_barrier_all(vk_cmd());
                 S.rast_discard = 0; g_gs_split_mode = 0;
             }
@@ -685,7 +686,7 @@ static void draw_idx(const p_draw_idx *d) {
         graphics_updates_ready();
         graphics_cpu_ready();
         int discard = S.rast_discard;
-        g_gs_split_mode = 1; S.rast_discard = 1; draw_idx(d);
+        gs_fx(discard); draw_idx(d);
         vk_end_pass(); vk_img_barrier_all(vk_cmd());
         S.rast_discard = discard;
         if (!discard) { g_gs_split_mode = 2; draw_idx(d); }

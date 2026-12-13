@@ -200,7 +200,7 @@ typedef struct {
     int setmemo;                        // gfx_vk_exec.c stage_set: 1 its set may be memoized per stage, 2 not (it reads handles or addresses from uniform buffer memory), 0 not known yet
     int cpuready;                       // gfx_vk_exec.c shader_cpu_ready: 1 it reads nothing from uniform buffer memory on the CPU, 2 it does, 0 not known yet
     int wmem;                           // gfx_vk_exec.c shader_wmem: 1 it writes memory (stores to storage buffers or images, atomics), 2 not, 0 not known yet
-    int gs_split; VkShaderModule gs_mod[2]; // 1: effects/raster modules ready, 2: cannot safely separate, 0: not checked
+    int gs_split; VkShaderModule gs_mod[3]; // 1: effects (one point) / raster / effects (no output) modules ready (spv_gs_split's modes 1-3), 2: cannot safely separate, 0: not checked
     uint8_t gs_acc_ready; uint8_t gs_acc[96]; // per-binding GS_ACC_* buffer access flags (gfx_vk_gs_batch.h)
 } vkshader_t;
 vkshader_t *vk_shader(uint64_t key, int stage);   // NULL when the bundle has no such shader

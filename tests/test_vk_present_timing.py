@@ -19,15 +19,18 @@ class PresentTiming(unittest.TestCase):
         if not cc:
             self.skipTest('a C compiler is needed for the resize check')
         src = SOURCE.read_text(encoding='utf-8')
-        start = src.index('static int swap_make(void)')
+        start = src.index('static VkExtent2D g_wext')   # swap_extent (DM_VK_SWAP_FIT), then swap_make
         prefix = src[start:src.index('    VkAndroidSurfaceCreateInfoKHR', start)]
         harness = r'''
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 typedef struct { int width, height; } ANativeWindow;
+typedef struct { uint32_t width, height; } VkExtent2D;
 static ANativeWindow *g_win, *current;
 static int g_swap, destroys;
-static struct { uint32_t width, height; } g_sext;
+static VkExtent2D g_sext;
 static ANativeWindow *dm_front_window(void) { return current; }
 static int ANativeWindow_getWidth(ANativeWindow *w) { return w->width; }
 static int ANativeWindow_getHeight(ANativeWindow *w) { return w->height; }
@@ -36,7 +39,7 @@ static void swap_destroy(void) { g_swap = 0; destroys++; }
     return 2;
 }
 int main(void) {
-    ANativeWindow w = {3200, 1440}; current = g_win = &w;
+    ANativeWindow w = {3200, 1440}; current = g_win = &w; (void)g_wext;
     g_swap = 1; g_sext.width = 3200; g_sext.height = 1440;
     assert(swap_make() == 1 && destroys == 0);
     w.width = 1440; w.height = 3200;
@@ -46,13 +49,23 @@ int main(void) {
     assert(swap_make() == 2 && destroys == 2);
     g_swap = 1; w.width = 0;
     assert(swap_make() == 1 && destroys == 2);
+    // DM_VK_SWAP_FIT=1: a 1920x1080 picture in a 3200x2136 window gets a 1920x1282 swapchain; one the picture fills keeps the window's size
+    g_fit_w = 1920; g_fit_h = 1080;
+    VkExtent2D e = swap_extent(3200, 2136); assert(e.width == 3200 && e.height == 2136);
+    setenv("DM_VK_SWAP_FIT", "1", 1);
+    e = swap_extent(3200, 2136); assert(e.width == 1920 && e.height == 1282);
+    e = swap_extent(1600, 900); assert(e.width == 1600 && e.height == 900);
+    w.width = 3200; w.height = 2136; g_swap = 1; g_sext.width = 1920; g_sext.height = 1282;
+    assert(swap_make() == 1 && destroys == 2);
+    unsetenv("DM_VK_SWAP_FIT");
+    assert(swap_make() == 2 && destroys == 3);
     return 0;
 }
 '''
         with tempfile.TemporaryDirectory(prefix='nx2a_present_resize_') as tmp:
             c, exe = Path(tmp) / 'check.c', Path(tmp) / 'check'
             c.write_text(harness, encoding='utf-8')
-            result = subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(exe)], capture_output=True, text=True)
+            result = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(exe), '-lm'], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             result = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

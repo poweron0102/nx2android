@@ -451,7 +451,7 @@ static void gs_fx(int discard) { g_gs_split_mode = g_gs_fx_discard ? 1 : 3; S.ra
 static void gs_batch_flush(void) {
     int n = g_gs_qn;
     if (!n || g_gs_flushing) return;
-    g_gs_qn = 0; g_gs_wr.n = 0; gs_fx_reset(&g_gs_fx); g_gs_flushing = 1; g_gs_fx_pass = 1;
+    g_gs_qn = 0; g_gs_wr.n = 0; gs_fx_reset(&g_gs_fx); g_gs_flushing = 1; g_gs_fx_pass = g_gs_fx_discard;
     vkshader_t *sv_sh[3] = {S.sh[0], S.sh[1], S.sh[2]};
     p_bind_buf sv_ubo0[16], sv_ubo2[16], sv_ssbo0[16], sv_ssbo2[16];
     memcpy(sv_ubo0, S.ubo[0], sizeof sv_ubo0);
@@ -472,11 +472,13 @@ static void gs_batch_flush(void) {
     int sv_dclamp = S.depth_clamp, sv_rdisc = S.rast_discard, sv_prestart = S.prim_restart;
     uint32_t sv_binst = g_draw_binst;
     int sv_mode = g_gs_split_mode;
-    // Canonical effects state: attachments and FS are inactive; rasterization too, unless the effects variant outputs nothing (gs_fx: then no discard).
+    // Canonical effects state: FS is inactive; with mode 3 (no output, no discard), keep the active pass's targets and viewport so Turnip stays on GMEM binning instead of its ~3x slower attachment-less/sysmem GS path.
     S.sh[1] = NULL; S.rast_discard = g_gs_fx_discard; S.depth_clamp = 0;
     memset(&S.poly, 0, sizeof S.poly); S.poly.front = 1; S.poly.mode = 2;
     memset(&S.ds, 0, sizeof S.ds); memset(&S.ms, 0, sizeof S.ms);
-    S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 1; S.vp[0][3] = 1; S.dnear = 0; S.dfar = 1;
+    if (g_gs_fx_pass) { S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 1; S.vp[0][3] = 1; }
+    else { S.ds.dt = 1; S.ds.dw = 1; S.ds.df = 2; }   // VK_COMPARE_OP_LESS when depth is attached (mode 3 emits no primitives, so nothing is written)
+    S.dnear = 0; S.dfar = 1;
     S.sc_set = 0; memset(S.vp_sw[0], 0, 4); memset(&S.pofs, 0, sizeof S.pofs); memset(S.blendc, 0, sizeof S.blendc);
     int subpasses = 1;
     for (int i = 0; i < n; i++) {
@@ -503,7 +505,7 @@ static void gs_batch_flush(void) {
     g_gs_split_mode = sv_mode;
     vk_end_pass();
     vk_img_barrier_all(vk_cmd());
-    { static int said; if (!said++) VKLOG("geometry-shader split effects: batched %d draws into %d attachment-less pass%s (DM_VK_GS_SPLIT_BATCH)", n, subpasses, subpasses == 1 ? "" : "es"); }
+    { static int said; if (!said++) VKLOG("geometry-shader split effects: batched %d draws into %d %s pass%s (DM_VK_GS_SPLIT_BATCH)", n, subpasses, g_gs_fx_pass ? "attachment-less" : "active-target", subpasses == 1 ? "" : "es"); }
     S.sh[0] = sv_sh[0]; S.sh[1] = sv_sh[1]; S.sh[2] = sv_sh[2];
     memcpy(S.ubo[0], sv_ubo0, sizeof S.ubo[0]);
     memcpy(S.ubo[2], sv_ubo2, sizeof S.ubo[2]);

@@ -333,7 +333,7 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     // Two bits per colour location: 0 inactive, 1 float/normalized/scaled, 2 uint, 3 sint.
     // Classify the actual Vulkan attachment, including format views, not the texture's base format (opt-in DM_VK_TYPED_COLOR_OUTPUT=1).
     uint32_t colors = 0;
-    if (vk_typed_color_output() && fs) for (uint32_t a = 0; a < k->ncol && a < 8; a++) {
+    if ((vk_typed_color_output() && fs) || (k->gs_split == 3 && !stg[1])) for (uint32_t a = 0; a < k->ncol && a < 8; a++) {
         uint32_t cls = 1;
         switch ((VkFormat)k->cfmt[a]) {
         case VK_FORMAT_UNDEFINED: cls = 0; break;
@@ -364,9 +364,23 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     }
     int flat = (int)k->debug_mode;
     if (!fs) flat = 0;
+    int gs_fx_fs = k->gs_split == 3 && !stg[1] && !k->raster_discard && !(colors & 0xAAAAu);
     if (flat & 1) {   // DM_VK_X_FLAT_VS: the fragment stage becomes flatdbg.frag
         static VkShaderModule fm; if (!fm) { VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof flatdbg_frag_spv, flatdbg_frag_spv}; VKCHK(vkCreateShaderModule(V.dev, &mi, NULL, &fm)); }
         for (uint32_t i = 0; i < ns; i++) if (ss[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) ss[i].module = fm;
+    } else if (gs_fx_fs) {
+        // Batched mode-3 GS effects run without the draw's FS (and emit no primitives); attach a 0-binding FS with active colour writes so Turnip does not take its ~3x slower disable_fs/rasterizer-discard GS path.
+        static atomic_flag gsfx_lk = ATOMIC_FLAG_INIT;
+        static _Atomic VkShaderModule gsfx_fm;
+        VkShaderModule fm = atomic_load(&gsfx_fm);
+        if (!fm) {
+            while (atomic_flag_test_and_set(&gsfx_lk)) {}
+            if (!(fm = atomic_load(&gsfx_fm))) { VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof flatdbg_frag_spv, flatdbg_frag_spv}; VKCHK(vkCreateShaderModule(V.dev, &mi, NULL, &fm)); atomic_store(&gsfx_fm, fm); }
+            atomic_flag_clear(&gsfx_lk);
+        }
+        ss[ns++] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", NULL};
+        static atomic_uchar noted_gsfx;
+        if (!atomic_exchange(&noted_gsfx, 1)) VKLOG("geometry-shader split effects: attached stub fragment shader (%u colour targets, depth %u)", k->ncol, k->dfmt);
     }
     if (flat) { static int n; if (n++ < 12) VKLOG("debugging: vertex shader %016llx with fragment %016llx: mode %d (1 magenta, 2 no depth test, 4 no blending); %u colour targets, blending %#x (target 0: src %u dst %u op %u, alpha src %u dst %u op %u, write mask %#x), depth test %u write %u func %u",
         (unsigned long long)stg[0]->key, (unsigned long long)fs->key, flat, k->ncol, k->blend_en, k->bl[0].src, k->bl[0].dst, k->bl[0].eq, k->bl[0].srca, k->bl[0].dsta, k->bl[0].eqa, k->wmask[0], k->dt, k->dw, k->df); }
@@ -395,7 +409,7 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     VkPipelineColorBlendAttachmentState cba[8];
     for (uint32_t i = 0; i < k->ncol; i++) cba[i] = (VkPipelineColorBlendAttachmentState){(k->blend_en >> i) & 1, bfac(k->bl[i].src), bfac(k->bl[i].dst), bop(k->bl[i].eq),
         bfac(k->bl[i].srca), bfac(k->bl[i].dsta), bop(k->bl[i].eqa), k->wmask[i]};
-    if (flat & 4) for (uint32_t i = 0; i < k->ncol; i++) { cba[i].blendEnable = 0; cba[i].colorWriteMask = 0xf; }
+    if ((flat & 4) || gs_fx_fs) for (uint32_t i = 0; i < k->ncol; i++) if ((flat & 4) || k->cfmt[i] != VK_FORMAT_UNDEFINED) { cba[i].blendEnable = 0; cba[i].colorWriteMask = 0xf; }
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, k->logic_en, (VkLogicOp)k->logic_op, k->ncol, cba, {0, 0, 0, 0}};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
                             VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH};

@@ -28,6 +28,7 @@ def harness():
     cache = next(line for line in source.splitlines() if 'g_drvc[DRVC];' in line)
     scratch_type = next(line for line in core.splitlines() if line.endswith('} scratch_blk;'))
     scratch_size = next(line for line in core.splitlines() if line.startswith('#define SCRATCH_BLOCK '))
+    scratch_type += '\n' + next(line for line in core.splitlines() if line.startswith('uint64_t g_scratch_bytes'))   # (vk_scratch counts its blocks)
     hash_fn = function(source, 'static inline uint64_t fnv(').replace('fnv(', 'production_fnv(', 1)
     return r'''
 #include <vulkan/vulkan_core.h>

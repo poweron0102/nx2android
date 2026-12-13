@@ -3,8 +3,10 @@
 #include "nvn_obj.h"
 #include "nvn_hmap.h"
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #define VKLOG(...) ((void)0)
 #define VKRED_ONCE(...) ((void)0)
 typedef int pthread_mutex_t;
@@ -21,6 +23,7 @@ typedef struct vkimg {
     struct vkimg *fb_twin;
     unsigned family_formats,family_closed;
     int format,content;
+    uint64_t vk_bytes,rt_last; int refill; // idle sweep (vk_tex_evict_idle)
 } vkimg_t;
 static unsigned written,uploads,created,dropped;
 static unsigned char retired[4096];
@@ -150,6 +153,19 @@ int main(void) {
     assert(vk_tex_(&pkg)==part_im && !last_since_set);
     g_pkg_part_env=NULL;
     storage[0]=0x83;
+    // Idle textures: a packaged image not looked up for DM_VK_TEX_IDLE presents goes at the first submission after a sweep, and the image made again over its storage is
+    // filled from it at its first use whatever object asks (plain alone has no content of its own). One the GPU wrote stays; DM_VK_TEX_CACHE_MB drops the least recent over it.
+    reset();vkimg_t *idle_im=vk_tex_(&pkg);assert(idle_im && idle_im->packaged && idle_im->content==0x83);idle_im->vk_bytes=4096;
+    g_tex_frame=1799;g_idle_due=1;vk_tex_evict_idle();assert(g_img_n==1);
+    g_tex_frame=1800;vk_tex_evict_idle();assert(g_img_n==1);   // (no sweep since: not due)
+    before=dropped;g_idle_due=1;vk_tex_evict_idle();assert(g_img_n==0 && dropped==before+1 && g_refill.n==1);
+    vkimg_t *again=vk_tex_(&plain);assert(again);assert(again->refill);assert(again->content==0x83);assert(g_refill.n==0 && g_img_n==1);
+    reset();vkimg_t *plain_im=vk_tex_(&plain);assert(plain_im && !plain_im->refill && plain_im->content==0);   // (without the refill: no content)
+    reset();idle_im=vk_tex_(&pkg);idle_im->gpu_w=1;g_tex_frame=5000;g_idle_due=1;vk_tex_evict_idle();assert(g_img_n==1);
+    reset();idle_im=vk_tex_(&pkg);idle_im->vk_bytes=2u<<20;g_tex_frame=100;setenv("DM_VK_TEX_IDLE","0",1);setenv("DM_VK_TEX_CACHE_MB","1",1);
+    g_idle_due=1;vk_tex_evict_idle();assert(g_img_n==0 && g_refill.n==1);unsetenv("DM_VK_TEX_IDLE");unsetenv("DM_VK_TEX_CACHE_MB");
+    reset();assert(!g_refill.n);   // (the pool's dropped keys go with it)
+    free(g_refill.keys);free(g_refill.vals);nvn_hm_init(&g_refill,sizeof(akey));
     // A real differing layout remains different even with equal formats.
     b=a;b.serial=2;b.has_layout=1;b.d.pkg_block_h=2;assert(!same(a,b));a.d.pkg_block_h=2;assert(same(a,b));
     a=base_tex(NVN_FORMAT_RGBA8,1);b=base_tex(NVN_FORMAT_RGBA8_SRGB,2);
@@ -166,5 +182,5 @@ int main(void) {
     a.d.target=b.d.target=NVN_TEXTURE_TARGET_3D;assert(!same(a,b));
     a.d.target=b.d.target=NVN_TEXTURE_TARGET_CUBEMAP;assert(!same(a,b));
     reset();free(g_by_key.keys);free(g_by_key.vals);free(g_by_serial.keys);free(g_by_serial.vals);
-    assert(created==dropped);puts("family pairs, metadata peers, upload visibility, closure and unique retirement passed");
+    assert(created==dropped);puts("family pairs, metadata peers, upload visibility, idle sweep, closure and unique retirement passed");
 }

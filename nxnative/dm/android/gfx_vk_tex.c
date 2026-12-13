@@ -283,7 +283,7 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
         VKRED_ONCE(96, "compressed image format %#x refused colour-attachment usage (%d): created without it", d->format, r);
         ci.usage &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; im->usage = ci.usage; r = vkCreateImage(V.dev, &ci, NULL, &im->img); }
     if (r) { VKRED_ONCE(10, "vkCreateImage failed (%d): %ux%ux%u format %#x (vk %d) target %d levels %u layers %u samples %u", r, im->w, im->h, im->d, d->format, f->vk, d->target, im->levels, im->layers, im->samples); free(im); return NULL; }
-    VkMemoryRequirements req; vkGetImageMemoryRequirements(V.dev, im->img, &req);
+    VkMemoryRequirements req; vkGetImageMemoryRequirements(V.dev, im->img, &req); im->vk_bytes = req.size;
     if ((ci.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && im->w >= 256) { static int n; if (n++ < 16)   // UBWC check: a compressed target takes room for its metadata
         VKLOG("target %ux%u format %d%s: %llu bytes", im->w, im->h, f->vk, im->fixed_fmt ? " (format-listed)" : "", (unsigned long long)req.size); }
     VkDeviceSize moff;
@@ -459,6 +459,52 @@ static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     }
     for (int j = 0; j < n; j++) { vkimg_t *o = nvn_hm_get(&g_by_key, &ks[j]); if (!o) continue; nvn_hm_del(&g_by_key, &ks[j]); img_drop(o); g_img_evicted++; }
 }
+// Idle textures. An image filled from guest memory (packaged) is a second copy of bytes the game's pool still holds, and it was kept until its pool went: NieR:Automata keeps
+// one 1.3 GB pool for good and streams its field through it, so the images only grew while walking (179 MB of them a minute into its desert, 359 MB after five on a Xiaomi
+// Pad 7, 128 MB not looked up for 1800 presents), until an 8 GB tablet swapped. Two rules drop them, each at the first submission after a sweep (every 300 presents):
+//   DM_VK_TEX_IDLE=<presents> (default PKG_IDLE, 0 turns it off): those not looked up for that long. At PKG_IDLE a texture has given up its write protection already
+//   (vk_tex_sweep), so its next use uploads it again anyway; the image going with it costs that use only the image's creation.
+//   DM_VK_TEX_CACHE_MB=<n> (default 0, no limit): while the driver's memory for these images is over n MB, the least recently looked up go as well, down to those of the
+//   last EVICT_KEEP presents (the frame's own are never dropped, so a scene that needs more than the budget keeps what it draws).
+// Only what the storage can give back goes: not an image the GPU wrote (a render target, a compute shader's or a copy's destination: gpu_w), whose content is nowhere else.
+// A dropped image's key is remembered (g_refill) so that the image made for it again is filled from its storage at its first use whatever texture object asks: the object that
+// made it CPU-written may be gone, and one made over the same storage since would have found the old image with its texels. Both switches are read at each sweep (live).
+// Runs on the replay thread with a submission open (vk_exec_reset), as evict_overlaps does: outside one, each deferred free would wait for the GPU (df_add)
+enum { TEX_IDLE = 1800 };   // PKG_IDLE (below)
+static nvn_hmap g_refill = {.klen = sizeof(akey)};   // akey → 1 (under g_img_mu)
+static uint64_t g_idle_n, g_idle_bytes, g_idle_back;   // images the idle sweep dropped and their driver memory, and how many were made again (the images line)
+static _Atomic int g_idle_due;
+typedef struct { uint64_t used, bytes; akey k; } idle_ent;
+static int idle_cmp(const void *a, const void *b) { uint64_t x = ((const idle_ent *)a)->used, y = ((const idle_ent *)b)->used; return x < y ? -1 : x > y; }
+static int64_t env_i64(const char *name, int64_t dflt) { const char *e = getenv(name); return e && *e ? atoll(e) : dflt; }
+static int idle_storage_backed(const vkimg_t *im) { return im->packaged && !im->gpu_w && !im->rt_last && !im->lin_mem; }
+void vk_tex_evict_idle(void) {
+    if (!atomic_exchange(&g_idle_due, 0)) return;
+    int64_t idle = env_i64("DM_VK_TEX_IDLE", TEX_IDLE), cap = env_i64("DM_VK_TEX_CACHE_MB", 0) << 20;
+    if (idle > 0 && idle < EVICT_KEEP) idle = EVICT_KEEP;
+    if (idle <= 0 && cap <= 0) return;
+    idle_ent *v = NULL; size_t nv = 0, vcap = 0; uint64_t total = 0, n = 0, bytes = 0;
+    pthread_mutex_lock(&g_img_mu);
+    for (uint32_t i = 0; i < g_by_key.cap; i++) {
+        vkimg_t *im = g_by_key.vals[i]; if (!im || !idle_storage_backed(im)) continue;
+        total += im->vk_bytes;
+        if (g_tex_frame - im->used < EVICT_KEEP) continue;
+        if (nv == vcap) { vcap = vcap ? vcap * 2 : 1024; idle_ent *nw = realloc(v, vcap * sizeof *v); if (!nw) break; v = nw; }
+        v[nv].used = im->used; v[nv].bytes = im->vk_bytes; memcpy(&v[nv].k, g_by_key.keys + (size_t)i * g_by_key.klen, sizeof(akey)); nv++;
+    }
+    if (nv) qsort(v, nv, sizeof *v, idle_cmp);
+    if (g_refill.n > 65536) { free(g_refill.keys); free(g_refill.vals); nvn_hm_init(&g_refill, sizeof(akey)); }   // (keys never asked for again: their pool lives on)
+    for (size_t i = 0; i < nv; i++) {   // the least recently looked up first
+        if (!((idle > 0 && g_tex_frame - v[i].used >= (uint64_t)idle) || (cap > 0 && total > (uint64_t)cap))) break;
+        vkimg_t *im = nvn_hm_del(&g_by_key, &v[i].k); if (!im) continue;
+        img_drop(im); nvn_hm_put(&g_refill, &v[i].k, (void *)1); total -= v[i].bytes; n++; bytes += v[i].bytes;
+    }
+    g_idle_n += n; g_idle_bytes += bytes;
+    pthread_mutex_unlock(&g_img_mu);
+    free(v);
+    static int nl; if (n && nl < 12) { nl++; VKLOG("textures: %llu not looked up lately dropped (%.1f MB of image memory; idle limit %lld presents, budget %lld MB), %.1f MB of them left",
+        (unsigned long long)n, bytes / 1048576.0, (long long)idle, (long long)(cap >> 20), total / 1048576.0); }
+}
 static vkimg_t *vk_tex_(const tex_t *t);
 vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     vkimg_t *im = vk_tex_(t); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[1] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return im; }
@@ -477,6 +523,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     // CPU-write marks affect uploads below, never storage identity. Packaged
     // initialization metadata may close a family but cannot split existing peers.
     pthread_mutex_lock(&g_img_mu);
+    akey k0 = k;   // (the exact key: the lookup may turn k into its family's)
     vkimg_t *im = keyed ? texture_storage_lookup(&k, t) : nvn_hm_get(&g_by_serial, &t->serial);
     if (!im) {
         if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
@@ -484,6 +531,9 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         if (k.family) im->family_formats = texture_family_bit(t->d.format);
         im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size;
         if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+        if (keyed && g_refill.n) {   // the idle sweep dropped its image, under its exact key or its family's (whichever texture made it): from its storage again
+            akey kf = k0; kf.family = 1; kf.d.format = texture_backing_format(t->d.format);
+            if ((nvn_hm_del(&g_refill, &k0) != NULL) | (nvn_hm_del(&g_refill, &kf) != NULL)) { im->refill = 1; g_idle_back++; } }
     }
     im->used = g_tex_frame;
     pthread_mutex_unlock(&g_img_mu);
@@ -496,7 +546,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     int content = TEX_CONTENT_NONE;
     if (t->mem) {
         // A key hit can reuse a packaged image for another texture over the same storage. Refresh it only before GPU writes have made the image authoritative.
-        if (packaged_tex(t) || (im->packaged && !im->gpu_w) || (first && nvn_ft_written(t))) content = TEX_CONTENT_TRACKED;
+        if (packaged_tex(t) || (im->packaged && !im->gpu_w) || (first && (im->refill || nvn_ft_written(t)))) content = TEX_CONTENT_TRACKED;
         else if (first) content = cpu_content_tex(t, f);
     }
     if (content == TEX_CONTENT_INITIAL) pkg_upload(im, t, f, 0, NULL);
@@ -529,14 +579,71 @@ static vkimg_t *vk_tex_(const tex_t *t) {
 // protection has split most mapped again in one piece (nvn_dirty_defrag: Xenoblade Chronicles 3 went from 43,000 mappings after 25 minutes of walking, toward the kernel's
 // limit of 65,530, to about 17,500)
 enum { PKG_IDLE = 1800, PKG_KEEP = 60, PKG_RUNS = 8000 };   // about 60 s and 2 s at 30 fps; at most about 16,000 mappings for the protection
+_Static_assert(TEX_IDLE == PKG_IDLE, "the idle sweep drops an image when its write protection goes");
 uint64_t g_tex_frame;
 typedef struct { uint64_t used; vkimg_t *im; } pkg_age;
 static int pkg_age_cmp(const void *a, const void *b) { uint64_t x = ((const pkg_age *)a)->used, y = ((const pkg_age *)b)->used; return x < y ? -1 : x > y; }
+// DM_VK_MEM_LOG=1 (live): every 900 presents, where the backend's memory is (the pools are DM_VK_MEMLOG's). Three lines:
+//   texture formats: the textures (not render targets) by how their format is stored, block-compressed on the GPU, decoded on the CPU into an uncompressed format (a device
+//   without BC) or uncompressed, and the largest formats; "guest" is the size of the same texels in the game's pool, which holds them too.
+//   image memory: the driver's memory for render targets, for textures filled from guest memory and for the rest; what the idle sweep can drop; the blocks small
+//   images share and how much of them is taken; scratch memory and descriptor pools (kept per submission slot).
+//   GPU mappings: the process's mappings of the GPU's device and of dma-bufs by size (/proc/self/smaps, read on a thread of its own), which tells the driver's own
+//   allocations apart (a size that repeats is one kind of buffer). Called with g_img_mu held
+static void *mem_maps_thread(void *arg) {
+    (void)arg; FILE *f = fopen("/proc/self/smaps", "r"); if (!f) return NULL;
+    enum { NB = 20 }; uint64_t n[2][NB] = {{0}}, sz[2][NB] = {{0}}, rss[2][NB] = {{0}}; int k = -1, bk = 0; char ln[512];   // [0] the GPU device, [1] dma-bufs; buckets: 4 KB << b
+    while (fgets(ln, sizeof ln, f)) {
+        unsigned long long lo, hi; char perms[8];
+        if (sscanf(ln, "%llx-%llx %7s", &lo, &hi, perms) == 3 && hi > lo && (perms[0] == 'r' || perms[0] == '-') && (perms[3] == 'p' || perms[3] == 's')) {
+            k = strstr(ln, "kgsl") || strstr(ln, "mali") ? 0 : strstr(ln, "dmabuf") ? 1 : -1;
+            if (k >= 0) { uint64_t s = hi - lo; bk = 0; while (bk < NB - 1 && (4096ull << bk) < s) bk++; n[k][bk]++; sz[k][bk] += s; }
+        } else if (k >= 0 && !strncmp(ln, "Rss:", 4)) rss[k][bk] += strtoull(ln + 4, NULL, 10) << 10;
+    }
+    fclose(f);
+    for (k = 0; k < 2; k++) { char b[1200]; int o = 0; uint64_t tn = 0, ts = 0, tr = 0; b[0] = 0;
+        for (int i = 0; i < NB; i++) { if (!n[k][i]) continue; tn += n[k][i]; ts += sz[k][i]; tr += rss[k][i];
+            if (o < (int)sizeof b - 80) o += snprintf(b + o, sizeof b - (size_t)o, " up to %llu KB: %llu, %.0f MB (resident %.0f);", (unsigned long long)(4ull << i), (unsigned long long)n[k][i], sz[k][i] / 1048576.0, rss[k][i] / 1048576.0); }
+        VKLOG("GPU mappings, %s: %llu, %.0f MB (resident %.0f MB):%s", k ? "dma-bufs (pools, window images)" : "the GPU device (the driver's memory)", (unsigned long long)tn, ts / 1048576.0, tr / 1048576.0, b); }
+    return NULL;
+}
+static void mem_line(void) {
+    // [0] drawn into (render targets), [1] filled from guest memory (packaged textures), [2] the rest; [3] of them, not looked up for PKG_IDLE presents; [4] what the idle sweep can drop
+    uint64_t n[5] = {0}, vk[5] = {0}, gb[5] = {0};
+    // textures (not render targets) by how their format is stored: [0] block-compressed on the GPU, [1] decoded on the CPU into an uncompressed format, [2] uncompressed;
+    // and by NVN format, for the largest few
+    uint64_t kn[3] = {0}, kvk[3] = {0}, kgb[3] = {0}; static uint64_t fvk[0x9D], fgb[0x9D], fn_[0x9D]; memset(fvk, 0, sizeof fvk); memset(fgb, 0, sizeof fgb); memset(fn_, 0, sizeof fn_);
+    for (int m = 0; m < 2; m++) { nvn_hmap *h = m ? &g_by_serial : &g_by_key;
+        for (uint32_t i = 0; i < h->cap; i++) { vkimg_t *im = h->vals[i]; if (!im) continue;
+            int c = im->rt_last ? 0 : im->packaged ? 1 : 2; uint64_t g = im->size > 0 ? (uint64_t)im->size : 0;
+            n[c]++; vk[c] += im->vk_bytes; gb[c] += g;
+            if (g_tex_frame - im->used >= PKG_IDLE) { n[3]++; vk[3] += im->vk_bytes; gb[3] += g; }
+            if (!m && idle_storage_backed(im)) { n[4]++; vk[4] += im->vk_bytes; gb[4] += g; }
+            if (c && im->nvn_format > 0 && im->nvn_format < 0x9D) { const vkfmt_t *f = vk_fmt(im->nvn_format); int k = !f ? 2 : f->dec ? 1 : f->compressed ? 0 : 2;
+                kn[k]++; kvk[k] += im->vk_bytes; kgb[k] += g; fn_[im->nvn_format]++; fvk[im->nvn_format] += im->vk_bytes; fgb[im->nvn_format] += g; } } }
+    char top[1400]; int tl = 0; top[0] = 0;
+    for (int r = 0; r < 8; r++) { int b = 0; for (int x = 1; x < 0x9D; x++) if (fvk[x] > fvk[b]) b = x; if (!fvk[b]) break;
+        const vkfmt_t *f = vk_fmt(b); tl += snprintf(top + tl, sizeof top - (size_t)tl, "%s%#x->vk%d%s %llu, %.0f MB (guest %.0f MB)", r ? "; " : "", b, f ? (int)f->vk : -1,
+            f && f->dec ? " decoded" : f && f->compressed ? " compressed" : "", (unsigned long long)fn_[b], fvk[b] / 1048576.0, fgb[b] / 1048576.0); fvk[b] = 0;
+        if (tl >= (int)sizeof top - 160) break; }
+    const double M = 1048576.0;
+    VKLOG("texture formats: compressed on the GPU %llu, %.0f MB (guest %.0f MB); decoded on the CPU %llu, %.0f MB (guest %.0f MB); uncompressed %llu, %.0f MB (guest %.0f MB); largest: %s",
+          (unsigned long long)kn[0], kvk[0] / M, kgb[0] / M, (unsigned long long)kn[1], kvk[1] / M, kgb[1] / M, (unsigned long long)kn[2], kvk[2] / M, kgb[2] / M, top);
+    void vk_mem_stats(uint64_t o[8]); uint64_t ms[8]; vk_mem_stats(ms);
+    VKLOG("image memory: render targets %llu, %.0f MB (guest %.0f MB); textures from guest memory %llu, %.0f MB (guest %.0f MB); other %llu, %.0f MB (guest %.0f MB); "
+          "idle %d presents %llu, %.0f MB; the idle sweep's %llu, %.0f MB (%llu dropped so far, %.0f MB; %llu made again); "
+          "image blocks %llu, %.0f MB (%.0f MB taken; %llu given back); scratch %llu blocks, %.0f MB (%llu given back); descriptor pools %llu",
+          (unsigned long long)n[0], vk[0] / M, gb[0] / M, (unsigned long long)n[1], vk[1] / M, gb[1] / M, (unsigned long long)n[2], vk[2] / M, gb[2] / M,
+          (int)PKG_IDLE, (unsigned long long)n[3], vk[3] / M, (unsigned long long)n[4], vk[4] / M, (unsigned long long)g_idle_n, g_idle_bytes / M, (unsigned long long)g_idle_back,
+          (unsigned long long)ms[6], ms[4] / M, ms[5] / M, (unsigned long long)ms[7], (unsigned long long)ms[1], ms[0] / M, (unsigned long long)ms[2], (unsigned long long)ms[3]);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_create(&th, &at, mem_maps_thread, NULL); pthread_attr_destroy(&at);
+}
 void vk_tex_sweep(void) {
     if (++g_tex_frame % 300) return;
     uint64_t idle = 0, lru = 0, before = nvn_dirty_released();
     pthread_mutex_lock(&g_img_mu);
     pkg_age *v = NULL; size_t nv = 0, cap = 0;
+    if (g_tex_frame % 900 == 0 && env_i64("DM_VK_MEM_LOG", 0)) mem_line();
     for (int m = 0; m < 2; m++) {
         nvn_hmap *h = m ? &g_by_serial : &g_by_key;
         for (uint32_t i = 0; i < h->cap; i++) {
@@ -558,10 +665,14 @@ void vk_tex_sweep(void) {
             runs = nvn_dirty_runs();
         }
     }
+    uint64_t dn = g_idle_n, db = g_idle_bytes, dk = g_idle_back;
     pthread_mutex_unlock(&g_img_mu);
     free(v);
+    atomic_store(&g_idle_due, 1);   // the idle textures' images go at the next submission (vk_tex_evict_idle)
+    { void vk_image_blocks_trim(void); vk_image_blocks_trim(); }
     static uint64_t total; total += idle + lru;
-    if (g_tex_frame % 3000 == 0) VKLOG("images: %llu live, %.0f MB of textures, %llu evicted so far (a newer texture over their memory)", (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted);
+    if (g_tex_frame % 3000 == 0) VKLOG("images: %llu live, %.0f MB of textures, %llu evicted so far (a newer texture over their memory), %llu dropped idle (%.0f MB of image memory; %llu made again)",
+                                       (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted, (unsigned long long)dn, db / 1048576.0, (unsigned long long)dk);
     { static uint64_t said; uint64_t r = __atomic_load_n(&g_pkg_raced, __ATOMIC_RELAXED);
         if (r != said) { said = r; VKLOG("packaged textures written by the game during their own upload: %llu so far (each uploaded again at its next draw)", (unsigned long long)r); } }
     if ((idle || lru) && (g_tex_frame % 3000 == 0 || lru)) VKLOG("packaged textures: %llu not drawn for %d presents and %llu least recently drawn released their write protection (%llu pages; %llu so far); %d protected runs",
@@ -579,6 +690,15 @@ void vk_tex_drop_pool(const void *pool) {   // the pool is finalized: its textur
             if (ks[n].pool == (uint64_t)(uintptr_t)pool) n++;
         }
         for (int j = 0; j < n; j++) { vkimg_t *im = nvn_hm_get(&g_by_key, &ks[j]); if (!im) continue; nvn_hm_del(&g_by_key, &ks[j]); img_drop(im); }
+    }
+    for (int n = 64; n == 64 && g_refill.n;) {   // and the keys of its images the idle sweep dropped
+        akey ks[64]; n = 0;
+        for (uint32_t i = 0; i < g_refill.cap && n < 64; i++) {
+            if (!g_refill.vals[i]) continue;
+            memcpy(&ks[n], g_refill.keys + (size_t)i * g_refill.klen, sizeof ks[n]);
+            if (ks[n].pool == (uint64_t)(uintptr_t)pool) n++;
+        }
+        for (int j = 0; j < n; j++) nvn_hm_del(&g_refill, &ks[j]);
     }
     pthread_mutex_unlock(&g_img_mu);
 }

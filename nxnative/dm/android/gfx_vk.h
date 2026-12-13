@@ -129,6 +129,8 @@ struct vkimg {
     uint64_t pkg_vgen; int pkg_sparse;   // a texture of a sparse virtual pool (read through its page table, nvn_sparse_copy): the mapping generation at its upload
     uint64_t used;                  // the present it was last looked up at (vk_tex: evict_overlaps)
     int looked;                     // looked up inside a submission once (vk_tex: its first use, when its content is decided; a lookup outside one records nothing)
+    uint64_t vk_bytes;              // the driver's memory for it (vkGetImageMemoryRequirements): the texture budget and the memory line (gfx_vk_tex.c vk_tex_evict_idle, mem_line)
+    int refill;                     // made again after the idle sweep dropped its image: filled from its storage at its first use, whatever texture object looks it up (vk_tex)
     uint64_t rt_last, rt_frames;     // as an attachment: 1 + the present it was last drawn in, and in how many presents in a row up to it (gfx_vk_exec.c async_pipe)
     int rt_left_out;                 // 1: draws into it while young went to the background threads (DM_VK_SYNC_PIPE_MS); 2: drawn in 3 presents in a row since (logged)
     uint64_t fdz_frame;             // depth images: 1 + the present at which a fragment shader that replaces depth last wrote it (gfx_vk_exec.c fdz)

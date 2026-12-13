@@ -92,6 +92,15 @@ metadata too; the compressed-image harness accepts the combined attachment type.
   independent of mutable buffers. Off by default: this profile's `env
   DM_VK_GS_SPLIT=1` enables it on Adreno only; `DM_VK_GS_SPLIT=0` provides a live A/B. Original depth
   comparisons and the shader bundle are retained.
+- **Memory given back on Android (core defaults).** The game keeps one 1.3 GB
+  pool for good and streams its field through it, so texture images only grew
+  while walking; it also makes six `CPU_NO_ACCESS` render-target pools (362 MB).
+  Textures filled from guest memory now lose their image after 1800 presents
+  unused (`DM_VK_TEX_IDLE`, refilled from the pool when drawn again),
+  `CPU_NO_ACCESS` pools take no hardware buffer until the GPU needs one
+  (`DM_VK_POOL_LAZY`), idle scratch blocks and empty 8 MB image blocks are freed.
+  On a Xiaomi Pad 7 (8 GB) the process went from 4.06 GB, swapping, to 3.05 GB
+  after about nine minutes (measured on the pre-rebase branch, 2026-11-14).
 
 The profile is data only. Runtime fixes follow shared NVN/Vulkan rules, with
 no title-specific execution branch or permanent diagnostic shader override.

@@ -853,6 +853,14 @@ static uint64_t zc_chunk(void) {
     return got;
 }
 static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end, int lazy);
+// A pool the game made CPU_NO_ACCESS is lazy too, wherever the uncached-read check or DM_VK_ZEROCOPY_LAZY would leave it backed when made: the game cannot read or write
+// it, so its pages wait for no write of the game's, and what games keep there is render targets, whose images are the driver's own and never read the pool's memory.
+// NieR:Automata has six of them (0xa1: CPU_NO_ACCESS | GPU_CACHED | COMPRESSIBLE; 250, 32, 32, 16, 16 and 16 MB) holding 175 MB of targets; as zero-copy pools their
+// 362 MB were hardware buffers, which the kernel can neither swap nor drop, on a tablet (Xiaomi Pad 7, 8 GB) that swapped for want of that much.
+// DM_VK_POOL_LAZY=0 (start-up): such pools are backed when made, as other pools
+static __thread int g_next_flags = -1;   // vk_pool_next_flags: the NVN flags of the pool this thread adds next (hle_nvn.c nvnMemoryPoolInitialize), -1 not said
+void vk_pool_next_flags(int flags) { g_next_flags = flags; }
+static int pool_lazy_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_POOL_LAZY"); v = !(e && !atoi(e)); } return v; }
 static uint64_t g_zc_bytes, g_cp_bytes, g_lazy_total, g_lazy_bytes, g_used_bytes;   // made zero-copy, copied, made lazy, lazy ones given their buffer, found by vk_pool_of so far (DM_VK_MEMLOG; removed pools are not taken off)
 // Lazy pools: a pool's buffer is made only when the GPU first uses it (vk_pool_of, pool_back), through the slabs and kept buffers as at creation; until then its pages stay
 // the game's anonymous memory, taken only where it writes and swappable. A hardware buffer's pages are all taken when it is allocated and never swapped: Pokemon Pokopia
@@ -906,11 +914,13 @@ static int zc_off(void) { static int v = -1; if (v < 0) v = getenv("DM_VK_NO_ZER
 void mtl_pool_add(const void *mem, uint64_t size) {
     vk_init();
     if (!size) return;
+    int flags = g_next_flags; g_next_flags = -1;
+    int noacc = flags >= 0 && (flags & 0x1) && !(flags & 0x300) && pool_lazy_on();   // CPU_NO_ACCESS, and not a physical or virtual pool (sparse textures' pages are mapped between them)
     uint64_t a = (uint64_t)(uintptr_t)mem; int whole = ((a | size) & 0xfff) || zc_over(size);   // copied in one piece
     uint64_t c = whole ? size : !zc_off() && size >= ZC_CHUNK ? zc_chunk() : ZC_CHUNK; int m = zc_lazy_mode();   // (the probe only where a pool is actually cut: not with zero copy off, nor for pools that never reach ZC_CHUNK)
     static uint64_t pg; if (!pg) pg = (uint64_t)getpagesize();   // (a 16 KB-page kernel: a pool only 4 KB-aligned is not swapped in place, it is copied as before)
     // (zero copy off: no lazy pools, and no uncached-read check either)
-    int lazy = !whole && !zc_off() && !((a | size) & (pg - 1)) && m && (m >= 2 || (size > c ? m == 1 : zc_uncached())) && nvn_dirty_tracked(mem, size);
+    int lazy = !whole && !zc_off() && !((a | size) & (pg - 1)) && (noacc || (m && (m >= 2 || (size > c ? m == 1 : zc_uncached())))) && nvn_dirty_tracked(mem, size);
     for (uint64_t o = 0; o < size; o += c) pool_add_one((const uint8_t *)mem + o, size - o < c ? size - o : c, a, a + size, lazy);
     if (size > c) VKLOG("memory pool %p +%#llx: %llu chunks of at most %#llx", mem, (unsigned long long)size, (unsigned long long)((size + c - 1) / c), c);
 }
@@ -1369,8 +1379,11 @@ void mtl_alias_drop_pool(const void *pool) { void vk_tex_drop_pool(const void *)
 // the game reads GPU results from cached memory, so such a pool is not copied back after each submission
 void vk_pool_set_flags(const void *mem, int flags) {
     pthread_rwlock_rdlock(&g_pool_mu);
-    for (int i = 0; i < g_npool; i++) if (g_pool[i].base == (uint64_t)(uintptr_t)mem) g_pool[i].flags = flags;   // (every chunk of it)
+    uint64_t size = 0;
+    for (int i = 0; i < g_npool; i++) if (g_pool[i].base == (uint64_t)(uintptr_t)mem) { g_pool[i].flags = flags; size = g_pool[i].end - g_pool[i].base; }   // (every chunk of it)
     pthread_rwlock_unlock(&g_pool_mu);
+    // DM_VK_MEM_LOG: what the game says of each pool of 1 MB or more (1 CPU_NO_ACCESS, 2 CPU_UNCACHED, 4 CPU_CACHED, 8 GPU_NO_ACCESS, 0x10 GPU_UNCACHED, 0x20 GPU_CACHED)
+    { static int n; const char *e = getenv("DM_VK_MEM_LOG"); if (e && atoi(e) && size >= (1u << 20) && n < 96) { n++; VKLOG("memory pool %p +%#llx: NVN flags %#x", mem, (unsigned long long)size, flags); } }
 }
 static uint64_t g_sync_bytes, g_sync_full;   // copied pools: bytes copied by the incremental sync, full copies
 // Copied pools: the guest's bytes into the GPU copy. The first sync copies the whole pool; later ones copy only the 64 KB blocks with pages the CPU wrote since the last
@@ -1474,7 +1487,12 @@ static VkQueryPool g_cq;
 enum { OQ_N = 8192, OQ_DEFAULT = 1 };   // on by default: the counter exists for the game's own culling, so a profile opts out only when measured to lose
 static VkQueryPool g_oqpool; static int g_oq_precise;   // precise: exact sample counts, else a query answers only zero / nonzero (what a visibility test reads)
 #define SCRATCH_BLOCK (8u << 20)
-typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize size, used; } scratch_blk;
+// A slot's scratch blocks beyond its first go back to the driver when SCRATCH_IDLE submissions of the slot in a row left them unused (slot_recycle). They were kept for
+// good, so each of the NSLOT slots held the scratch memory of the largest submission it ever recorded: a load's texture uploads (tens of MB in one submission) stayed
+// allocated, host-visible and mapped, for the rest of the session
+enum { SCRATCH_IDLE = 64 };
+typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize size, used; int idle; } scratch_blk;
+uint64_t g_scratch_bytes, g_scratch_n, g_scratch_freed, g_dp_n;   // live scratch memory and blocks, blocks given back so far, descriptor pools (atomic: the memory line)
 typedef struct { int kind; void *a; void *b; } dfree_t;   // 0 buffer+memory, 1 image+memory, 2 view
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; int q; uint64_t oq0; uint32_t oqn, oql; } post_op;   // q: a timestamp counter's query in g_cq, or -1
 // kind 3: a samples-passed report's segment (oq0/oqn its queries by sequence number, oql the draws of it that count one sample without a query, mode a reset
@@ -1644,7 +1662,14 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
         else if (d->kind == 3) vkDestroyBufferView(V.dev, (VkBufferView)d->a, NULL);
     }
     free(df);
-    for (int i = 0; i < s->nblk; i++) s->blk[i].used = 0;
+    int nb = 0;
+    for (int i = 0; i < s->nblk; i++) {   // (the GPU has passed the slot's submission, and a block it left unused was not in it)
+        scratch_blk *b = &s->blk[i]; b->idle = b->used ? 0 : b->idle + 1; b->used = 0;
+        if (i && b->idle >= SCRATCH_IDLE) { vkDestroyBuffer(V.dev, b->b, NULL); vkFreeMemory(V.dev, b->m, NULL);   // (freeing the memory unmaps it)
+            __atomic_fetch_sub(&g_scratch_bytes, b->size, __ATOMIC_RELAXED); __atomic_fetch_sub(&g_scratch_n, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_scratch_freed, 1, __ATOMIC_RELAXED); continue; }
+        s->blk[nb++] = *b;
+    }
+    s->nblk = nb;
     for (int i = 0; i < s->ndp; i++) vkResetDescriptorPool(V.dev, s->dp[i], 0);
     s->dp_cur = 0; s->dp_counted = -1;
     // The pool is not reset: each command buffer is reset as it is begun again (the pool allows it). A reset of the transient pool made Adreno's driver free the
@@ -1712,6 +1737,7 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
     VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &b->m)); VKCHK(vkBindBufferMemory(V.dev, b->b, b->m, 0));
     void *m; VKCHK(vkMapMemory(V.dev, b->m, 0, VK_WHOLE_SIZE, 0, &m)); b->p = m;
+    __atomic_fetch_add(&g_scratch_bytes, b->size, __ATOMIC_RELAXED); __atomic_fetch_add(&g_scratch_n, 1, __ATOMIC_RELAXED);
     b->used = n; *buf = b->b; *off = 0; return b->p;
 }
 // The deferred frees have a lock of their own: the replay thread adds to its slot's list while it records (holding g_sub_lock for the whole submission), and a game
@@ -1741,12 +1767,29 @@ static void df_add(int kind, void *a, void *b) {
 // ran towards the kernel's per-process mapping limit (Xenoblade Chronicles 3: about 9,400 driver mappings in its first area, 2,216 of them 172 KB). Images up to
 // IMG_SLOT_MAX take a slot of a block (64 slots, 2 MB to IMG_BLOCK bytes), in size classes 2^(k/2) x 4 KB apart (a slot is at most 41% larger than the image); larger ones, or
 // ones that need more than 4 KB alignment, get memory of their own
-enum { IMG_CLASSES = 18, IMG_BLOCK = 32 << 20 };
+// A block whose slots are all free goes back to the driver once it has stayed so from one trim to the next (vk_image_blocks_trim, every 300 presents), and a new image
+// takes a slot of the fullest block of its class, so the blocks that images leave empty out. Blocks used to be kept for good: with images dropped only when their pool went
+// that cost nothing, but the textures the idle sweep now drops (gfx_vk_tex.c vk_tex_evict_idle) would have left their memory with the driver.
+// A block is at most IMG_BLOCK bytes, 8 MB: at 32 MB, the classes of large slots made a whole block for a few images each (NieR:Automata's desert on a Xiaomi Pad 7:
+// 21 blocks of 270 MB in all with 106 MB of their slots taken). A 2 MB class now has 4 slots a block, a 128 KB one 64 as before
+enum { IMG_CLASSES = 18, IMG_BLOCK = 8 << 20 };
 #define IMG_SLOT_MAX ((VkDeviceSize)2 << 20)
-typedef struct imgblk { VkDeviceMemory m; uint32_t type, cls, nslot, nfree; uint64_t bits[128]; struct imgblk *next; } imgblk;   // bits: 1 = slot free
+typedef struct imgblk { VkDeviceMemory m; uint32_t type, cls, nslot, nfree; int idle; uint64_t bits[128]; struct imgblk *next; } imgblk;   // bits: 1 = slot free; idle: all free at the last trim
 typedef struct { imgblk *b; uint32_t slot; } imgsub;
 static imgblk *g_imgblk[IMG_CLASSES]; static pthread_mutex_t g_imgblk_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_imgblk_n, g_imgblk_bytes, g_imgblk_used, g_imgblk_freed;   // blocks, their memory, the slots taken of it, blocks given back so far (under g_imgblk_mu: the memory line)
 static VkDeviceSize img_class_size(int c) { return (c & 1 ? 6144ull : 4096ull) << (c >> 1); }   // 4K, 6K, 8K, 12K, 16K, 24K, ... 2M
+void vk_image_blocks_trim(void) {
+    imgblk *dead = NULL;
+    pthread_mutex_lock(&g_imgblk_mu);
+    for (int c = 0; c < IMG_CLASSES; c++) for (imgblk **pb = &g_imgblk[c], *b; (b = *pb); ) {
+        if (b->nfree != b->nslot) { b->idle = 0; pb = &b->next; continue; }
+        if (!b->idle) { b->idle = 1; pb = &b->next; continue; }
+        *pb = b->next; b->next = dead; dead = b; g_imgblk_n--; g_imgblk_bytes -= (uint64_t)b->nslot * img_class_size(c); g_imgblk_freed++;
+    }
+    pthread_mutex_unlock(&g_imgblk_mu);
+    while (dead) { imgblk *b = dead; dead = b->next; vkFreeMemory(V.dev, b->m, NULL); free(b); }   // (its images were destroyed before their slots came back: img_sub_free)
+}
 VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub) {
     *off = 0; *sub = NULL;
     int c = 0; while (c < IMG_CLASSES && img_class_size(c) < req->size) c++;
@@ -1756,22 +1799,29 @@ VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, V
         return vkAllocateMemory(V.dev, &ai, NULL, &m) ? VK_NULL_HANDLE : m;
     }
     pthread_mutex_lock(&g_imgblk_mu);
-    imgblk *b = g_imgblk[c]; while (b && (b->type != type || !b->nfree)) b = b->next;
+    imgblk *b = NULL; for (imgblk *x = g_imgblk[c]; x; x = x->next) if (x->type == type && x->nfree && (!b || x->nfree < b->nfree)) b = x;   // the fullest one
     if (!b) {
-        b = calloc(1, sizeof *b); b->type = type; b->cls = (uint32_t)c; VkDeviceSize bs = img_class_size(c) * 64; if (bs < (2 << 20)) bs = 2 << 20; if (bs > IMG_BLOCK) bs = IMG_BLOCK; b->nslot = (uint32_t)(bs / img_class_size(c));   // 64 slots, 2 MB to 32 MB
+        b = calloc(1, sizeof *b); b->type = type; b->cls = (uint32_t)c; VkDeviceSize bs = img_class_size(c) * 64; if (bs < (2 << 20)) bs = 2 << 20; if (bs > IMG_BLOCK) bs = IMG_BLOCK; b->nslot = (uint32_t)(bs / img_class_size(c));   // 64 slots, 2 MB to IMG_BLOCK
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, (VkDeviceSize)b->nslot * img_class_size(c), type};
         if (vkAllocateMemory(V.dev, &ai, NULL, &b->m)) { pthread_mutex_unlock(&g_imgblk_mu); free(b); return VK_NULL_HANDLE; }
         for (uint32_t i = 0; i < b->nslot; i++) b->bits[i >> 6] |= 1ull << (i & 63);
-        b->nfree = b->nslot; b->next = g_imgblk[c]; g_imgblk[c] = b;
+        b->nfree = b->nslot; b->next = g_imgblk[c]; g_imgblk[c] = b; g_imgblk_n++; g_imgblk_bytes += ai.allocationSize;
     }
     uint32_t i = 0; while (!b->bits[i >> 6]) i += 64; i += (uint32_t)__builtin_ctzll(b->bits[i >> 6]);
-    b->bits[i >> 6] &= ~(1ull << (i & 63)); b->nfree--;
+    b->bits[i >> 6] &= ~(1ull << (i & 63)); b->nfree--; b->idle = 0; g_imgblk_used += img_class_size(c);
     pthread_mutex_unlock(&g_imgblk_mu);
     imgsub *s = malloc(sizeof *s); s->b = b; s->slot = i; *sub = s; *off = (VkDeviceSize)i * img_class_size(c);
     return b->m;
 }
-static void img_sub_free(imgsub *s) {   // the slot is free again; blocks are kept (the next images of the class take them)
-    pthread_mutex_lock(&g_imgblk_mu); s->b->bits[s->slot >> 6] |= 1ull << (s->slot & 63); s->b->nfree++; pthread_mutex_unlock(&g_imgblk_mu); free(s);
+static void img_sub_free(imgsub *s) {   // the slot is free again; its block goes once all of them have been for a while (vk_image_blocks_trim)
+    pthread_mutex_lock(&g_imgblk_mu); s->b->bits[s->slot >> 6] |= 1ull << (s->slot & 63); s->b->nfree++; g_imgblk_used -= img_class_size((int)s->b->cls); pthread_mutex_unlock(&g_imgblk_mu); free(s);
+}
+// The backend's own memory, for the memory line (gfx_vk_tex.c mem_line): [0] scratch bytes, [1] scratch blocks, [2] scratch blocks given back so far, [3] descriptor pools
+// (kept per slot, each sized by DP_CAP), [4] image block bytes, [5] the bytes of their slots that are taken, [6] image blocks, [7] image blocks given back so far
+void vk_mem_stats(uint64_t o[8]) {
+    o[0] = __atomic_load_n(&g_scratch_bytes, __ATOMIC_RELAXED); o[1] = __atomic_load_n(&g_scratch_n, __ATOMIC_RELAXED); o[2] = __atomic_load_n(&g_scratch_freed, __ATOMIC_RELAXED);
+    o[3] = __atomic_load_n(&g_dp_n, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_imgblk_mu); o[4] = g_imgblk_bytes; o[5] = g_imgblk_used; o[6] = g_imgblk_n; o[7] = g_imgblk_freed; pthread_mutex_unlock(&g_imgblk_mu);
 }
 void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { df_add(0, (void *)b, (void *)m); }
 void vk_defer_free_image_sub(VkImage i, void *sub) { df_add(4, (void *)i, sub); }
@@ -1802,7 +1852,7 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l) {
             for (int t = 0; t < 9; t++) if (DP_CAP[t]) sz[nz++] = (VkDescriptorPoolSize){(VkDescriptorType)t, DP_CAP[t]};
             VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, DP_SETS, nz, sz};
             if (s->ndp == s->capdp) { s->capdp = s->capdp ? 2 * s->capdp : 4; s->dp = realloc(s->dp, s->capdp * sizeof *s->dp); }
-            VKCHK(vkCreateDescriptorPool(V.dev, &pi, NULL, &s->dp[s->ndp++]));
+            VKCHK(vkCreateDescriptorPool(V.dev, &pi, NULL, &s->dp[s->ndp++])); __atomic_fetch_add(&g_dp_n, 1, __ATOMIC_RELAXED);
         }
         if (s->dp_cur != s->dp_counted) { memset(s->dp_used, 0, sizeof s->dp_used); s->dp_sets = 0; s->dp_counted = s->dp_cur; }
         int fits = s->dp_sets < DP_SETS;

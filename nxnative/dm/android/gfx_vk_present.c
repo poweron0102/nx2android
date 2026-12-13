@@ -1674,6 +1674,8 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
         void vk_pass_report(void); vk_pass_report();
         { int vk_oq_stats_line(char *b, size_t n, double frames); char oqb[320];   // samples-passed counting (gfx_vk_occlusion.inc): no line while the game uses no occlusion counter
           if (vk_oq_stats_line(oqb, sizeof oqb, 600) > 0) VKLOG("%s (last 600)", oqb); }
+        { int vk_cross_stats_line(char *b, size_t n, double frames); char xcb[256];
+          if (vk_cross_stats_line(xcb, sizeof xcb, 600) > 0) VKLOG("%s (last 600)", xcb); }
         { static int lf = -1; if (lf < 0) { const char *e = getenv("DM_LOG_FPS"); lf = e && atoi(e) > 0; }   // the descriptor caches (gfx_vk_exec.c), only with DM_LOG_FPS=1
           if (lf) { extern uint64_t g_memo_why[6], g_cbpath[3], g_cbmiss[3], g_rmemo_hit, g_rmemo_put, g_tvc_hit, g_tvc_miss, g_tvc_cold, g_c2_hit, g_c2_put, g_drv_content;
             static uint64_t pw[6], pc[3], pm[3], prh, prp, pth, ptm, ptc, p2h, p2p, pdc;

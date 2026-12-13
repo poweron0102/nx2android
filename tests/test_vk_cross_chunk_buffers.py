@@ -276,6 +276,27 @@ int main(void) {
     assert(vk_cross_buf(raddr, rlen2, &br2, &or2));
     assert(br2 == br && g_copy_ops == copies_before + 2);
 
+    // 6d. Intermittent dirty writes separated by a clean submission reset dirty_hits
+    // so streaming writes into a static geometry arena never permanently flip dynamic=1.
+    g_fence++;
+    assert(vk_cross_buf(raddr, rlen2, &br2, &or2)); // clean submission resets dirty_hits to 0
+    for (int k = 0; k < 2; k++) {
+        g_fence++;
+        guest_cpu_write(CHUNK + 0x20 + (size_t)k, (uint8_t)(0xA0 + k));
+        assert(vk_cross_buf(raddr, rlen2, &br2, &or2));
+    }
+    g_fence++;
+    copies_before = g_copy_ops;
+    assert(vk_cross_buf(raddr, rlen2, &br2, &or2)); // clean hit resets streak again
+    assert(g_copy_ops == copies_before);
+    g_fence++;
+    guest_cpu_write(CHUNK + 0x22, 0xA2);
+    assert(vk_cross_buf(raddr, rlen2, &br2, &or2));
+    g_fence++;
+    copies_before = g_copy_ops;
+    assert(vk_cross_buf(raddr, rlen2, &br2, &or2)); // still write-protected, not dynamic
+    assert(g_copy_ops == copies_before);
+
     // 7. Repeated CPU writes switch entry to dynamic mode (releases protection, refreshes once per submission)
     guest_cpu_write(CHUNK + 0x124, 0xCD);
     assert(vk_cross_buf(vaddr, vlen3, &b2, &o2));

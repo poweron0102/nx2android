@@ -2262,6 +2262,11 @@ int vk_cross_buf(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) 
                     e->dynamic = 1;
                     if (e->dirty_prot) { rel_a[nrel] = e->addr; rel_n[nrel] = e->len; nrel++; e->dirty_prot = 0; }
                 }
+            } else if (e->sync_fence != sub_f) {
+                // Only consecutive dirty submissions promote to per-submission dynamic refresh;
+                // occasional streaming writes into a static geometry arena stay write-protected.
+                e->dirty_hits = 0;
+                e->sync_fence = sub_f;
             }
             if (!need_full && need_len > e->len) { old_len = e->len; tail_len = need_len - e->len; }
             e->len = need_len;
@@ -2346,6 +2351,18 @@ fail_cleanup:
     for (int i = 0; i < nrel; i++) nvn_dirty_release((const void *)(uintptr_t)rel_a[i], rel_n[i]);
     for (int i = 0; i < nf; i++) vk_defer_free_buffer(fb[i], fm[i]);
     return 0;
+}
+int vk_cross_stats_line(char *b, size_t n, double frames) {
+    static uint64_t pc, ph;
+    pthread_mutex_lock(&g_cross_mu);
+    uint64_t cc = g_cross_copies, ch = g_cross_hits, cb = g_cross_bytes;
+    int dyn = 0; for (int i = 0; i < CROSS_CAP; i++) if (g_cross[i].buf && g_cross[i].dynamic) dyn++;
+    pthread_mutex_unlock(&g_cross_mu);
+    if (cc == pc && ch == ph) return 0;
+    int r = snprintf(b, n, "cross-chunk bridges per frame: %.2f copies, %.1f hits (%.1f MiB cached, %d dynamic)",
+                     (cc - pc) / frames, (ch - ph) / frames, (double)cb / 1048576.0, dyn);
+    pc = cc; ph = ch;
+    return r;
 }
 // GPU writes to pool memory (buffer copies and fills, texture → buffer copies, storage buffers of dispatches) whose submission may not have completed:
 // until it has, a CPU read of that memory (vk_ubd_read: a shadow, a handle in a uniform buffer) may see the bytes from before them or after them
